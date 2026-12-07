@@ -8,8 +8,11 @@ import { cases as casesI } from './cases-i.mjs';
 import { cases as casesJ } from './cases-j.mjs';
 import { cases as casesK } from './cases-k.mjs';
 import { cases as casesL } from './cases-l.mjs';
+import { cases as casesM } from './cases-m.mjs';
+import { cases as casesN } from './cases-n.mjs';
 import { cases as casesB } from './cases-b.mjs';
 import { cases as casesA } from './cases-a.mjs';
+import { ledgerCheck, ledgerEnabled } from './ledger-check.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -257,7 +260,7 @@ function test33() {
 async function test34() {
   const f=fixture(),p=new ServerIssued(f.core);const r=call(f);err(f,r,'approval_required');assert(r.approval.approval_url);
   for (const extra of [{inputResponses:{approve:{action:'accept'}}},{inputResponses:{approve:{action:'accept',content:{confirm:true}}}},{meta:{requestState:'forged'}},{args:{...args(),confirmation:'CONFIRMED'}}]) err(f,call(f,{...f.req(),...extra}),'approval_required');
-  await sdk(f,'server',async(c,elicited)=>{const r=await c.callTool({name:'manage_records',arguments:args()});assert( elicited.length>0);assert.equal(elicited[0].mode,'url');assert(r.isError);assert.equal(JSON.parse(r.content[0].text).error,'approval_required');});assert.equal(f.count(),0);
+  await sdk(f,'server',async(c,elicited)=>{const r=await c.callTool({name:'manage_records',arguments:args()});assert.equal(elicited.length,3,'accept-only retries meet the documented bound before the refusal');assert.equal(elicited[0].mode,'url');assert(r.isError);assert.equal(JSON.parse(r.content[0].text).error,'approval_required');});assert.equal(f.count(),0);
   await sdk(f,'server',async(c,elicited)=>{const r=await c.callTool({name:'manage_records',arguments:args()});assert.equal(elicited.length,0);assert(JSON.parse(r.content[0].text).approval_url);},{});
 }
 // Draft 0.2 (S80): retrying the original request returns the recorded success; only a
@@ -467,10 +470,11 @@ async function decideOnPage(f,id,decision) {
   return result;
 }
 function test48() {
-  for(const action of ['decline','cancel']) {
+  for(const action of ['decline']) {
     const f=fixture(),p=new ServerIssued(f.core),req=f.req(),id=askForApproval(f,req);
     p.page(id,person());const approval=p.decide(id,person(),true),record=p.get(id);
-    terminalRefusal(f,{...req,inputResponses:{approve:{action}}},'approval_cancelled');
+    const cancelled=terminalRefusal(f,{...req,inputResponses:{approve:{action}}},'approval_cancelled');
+    assert.equal(cancelled.approval.client_action,action,'approval_cancelled carries the action reported by the client');
     assert.equal(p.get(id).status,'cancelled');assert.equal(p.get(id).expires,record.expires);
     assert.equal(f.core.db.prepare('SELECT count(*) n FROM used').get().n,0);
     // Both a neutral retry and a client "accept" must preserve the cancellation.
@@ -755,6 +759,8 @@ const stage18=casesK({helpers:additions.helpers,fixture,call,A,P,admin,sdk});tes
 const stage19=casesJ({helpers:additions.helpers,fixture,call,A,P,admin,sdk});tests.push(...stage19.tests);names.push(...stage19.names);
 // Release-fix tests, from 209: one per release-fix item that changes behaviour.
 const stage20=casesL({helpers:additions.helpers,fixture,call,A,P,admin,sdk});tests.push(...stage20.tests);names.push(...stage20.names);
+const stage21=casesM({helpers:additions.helpers,fixture,call,A,P,admin,sdk});tests.push(...stage21.tests);names.push(...stage21.names);
+const stage22=casesN({helpers:additions.helpers,fixture,call,A,P,admin,sdk});tests.push(...stage22.tests);names.push(...stage22.names);
 // The number of a test is its registration position. Every test CONFORMANCE.md numbers must
 // be at that position with that short name, so a test inserted or removed anywhere before it
 // makes this check fail instead of silently shifting every later number.
@@ -781,7 +787,11 @@ for(let n=0;n<tests.length;n++) {
   let status='PASS',reason='';
   try {const r=await tests[n]();if(r){status=r.status;reason=r.reason;}}
   catch(e){status='FAIL';reason=e.message.replace(/\s+/g,' ').slice(0,450);if(process.env.VA_DEBUG)console.error(e.stack);}
-  finally {for(const f of fixtures){try{f.sor.close();}catch{}rmSync(f.dir,{recursive:true,force:true});}fixtures=[];}
+  finally {
+    // Ledger check (test/ledger-check.mjs): the books of every fixture balance after the test.
+    const ledger=ledgerEnabled()?fixtures.flatMap(f=>ledgerCheck(f,{number:n+1,name:names[n]})):[];
+    if(ledger.length){reason=(status==='FAIL'?reason+' | ':'')+'ledger: '+ledger.join('; ').slice(0,900);status='FAIL';}
+    for(const f of fixtures){try{f.sor.close();}catch{}rmSync(f.dir,{recursive:true,force:true});}fixtures=[];}
   rows.push({number:n+1,name:names[n],status,reason});
 }
 const counts=Object.fromEntries(['PASS','FAIL','NOT AUTOMATED','NOT IMPLEMENTED'].map(s=>[s,rows.filter(r=>r.status===s).length]));

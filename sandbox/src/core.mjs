@@ -21,8 +21,15 @@ const MESSAGES = {
     ? 'This change needs approval. A person approves or denies it on the approval page at approval_url. Nothing needs to be copied or pasted back. After the decision, send the same request again.'
     : "This change needs a person's approval. Open the approval page, review the change, and approve or deny it there. Nothing needs to be copied or pasted back. Then continue here.",
   approval_denied: (d,now) => `A person denied this change on the approval page. It will not run. It cannot be asked for again for ${withDuration(d.retry_after ?? 0,now)}, and no approval prompt will appear before then. Do not ask again unless the person asks.`,
-  approval_cancelled: (d,now) => `The request was declined in the client, so the change did not run and its approval was cancelled. ${d.retry_after ? `No approval prompt will appear for this change for ${withDuration(d.retry_after,now)}.` : 'It can be asked for again.'}`,
+  // S92: the client, not a person, reported a decline or a dismissal. Off:
+  // decline-shown-as-denial attributes a decline to a person as a denial.
+  approval_cancelled: (d,now) => {
+    const lead=d.client_action==='decline'&&mutated('decline-shown-as-denial')?'A person denied this change on the approval page':d.client_action==='cancel'?'The client reported that the request was dismissed':'The client reported a decline';
+    if (d.client_action==='cancel') return `${lead}${mutated('veto-message-names-person')?' test-person':''}. This request did not run.${d.__approved?' The approval still stands. The same request sent again is checked against that approval.':''}`;
+    return `${lead}${mutated('veto-message-names-person')?' test-person':''}, so the change did not run and its approval was cancelled. ${d.retry_after ? `No approval prompt will appear for this change for ${withDuration(d.retry_after,now)}.` : 'It can be asked for again.'}`;
+  },
   approval_limit_reached: (d,now) => `No approval can be requested now: ${d.open} of ${plural(d.limit,'approval request')} are open or were recently declined or denied, and those count until they expire. Nothing is pending for this change. Try again in ${withDuration(d.retry_after,now)}.`,
+  approval_expired: () => 'This approval is outside its allowed time window. The change did not run.',
   // S64/S65: after consumption the approval stays used. Neither message names a
   // record-state reason, so it is safe for a principal that may not read (S77).
   conflict: () => 'The approved change was not made because it no longer fits the records now. The approval has been used and will not run again. If the change is still wanted, ask for it again as a new change, which needs a new approval.',
@@ -38,6 +45,8 @@ export const recordedSentence = at => `This is the recorded outcome of an earlie
 export const ID_FORMAT = /^[A-Za-z0-9_-]{1,64}$/;
 export const CREATE = 'mcp:tools/call:create_record';
 export const COPY = 'mcp:tools/call:copy_record_owner';
+const DISTINGUISHING_OPERATIONS = new Set([OP,QUERY,CREATE,COPY,'mcp:tools/call:delete_records','http:PATCH:/records']);
+export const acceptsChangeTag = operation => DISTINGUISHING_OPERATIONS.has(operation) || (!mutated('default-unknown-http-tag-hint-missing') && /^http:PATCH:\/records(\/|\?|$)/.test(operation));
 // S60(c)/S65: the kind of write is derived from the operation in one place, used by
 // step 1, prepare, presentation and execution. The tools that name a kind of write
 // declare it in their operation; the generic HTTP mapping, which has no tool schema,
@@ -69,6 +78,9 @@ export function stateKeyProblem(key) {
 class Refusal extends Error { constructor(code) { super(code); this.code = code; } }
 const refuse = code => { throw new Refusal(code); };
 const invalidInput = details => Object.assign(new Refusal('invalid_input'), { details });
+// S13 sandbox bound: one full repeat after a failed consumption re-check.
+const CONSUMPTION_REPEATS = 1;
+export const RECHECK_CONSUMPTION = Symbol('recheck consumption');
 // Milestone 1, WP3. Every guarded request goes through Core.handle in this order, and
 // no other order exists in the sandbox:
 //   shape      shapeRequest: one parse, no state, no hash (S3, S4, S65)
@@ -162,6 +174,10 @@ export class Core {
     if (mutated('skew-raise-revives')) return now;
     return Number.isSafeInteger(c?.skew_at) ? Math.min(c.skew_at, now) : now;
   }
+  approvalTimeValid(c, settings=this.settings()) {
+    const now=this.now(), skew=this.expirySkew(c);
+    return c.iat<=now+skew && now<c.exp+skew && c.exp-c.iat<=settings.maxLifetime;
+  }
   // S61: state_hash and manifest_hash are HMAC-SHA-256 under the server key, over the
   // RFC 8785 form of the objects the text gives, encoded base64url without padding.
   // S65: the state holds values read from the system of record, which need not have an
@@ -211,6 +227,7 @@ export class Core {
     if (!person?.authenticated) return false;
     const s = this.settings(), account = request?.account ?? request?.change?.account;
     const operationName = request?.operation ?? request?.change?.operation;
+    if (this.coveredBy(s, operationName).any && !this.#hasServerIssuedApproverType(s, operationName)) return false;
     const admins = Array.isArray(s.pageAdministrators?.[account]) ? s.pageAdministrators[account] : [];
     const named = Array.isArray(s.approvers?.[account]) ? s.approvers[account] : [];
     // S22, from the permission model (S76). It is not a setting, and every branch uses it.
@@ -239,7 +256,7 @@ export class Core {
   // read every field and record the answer depends on. Established for each answer, by
   // the same authorize() call that step 1 uses (S60(a)).
   coveredReader(req, p) {
-    return authorize(this.sor, { id:req.principal }, { account:req.account, operation:req.operation, change:p.change, records:p.records, copies:p.copies ?? [] }, 'read').allowed;
+    return authorize(this.sor, { id:req.principal }, { account:req.account, operation:req.operation, change:p.change, records:p.records, copies:mutated('cancel-returns-change') && req.inputResponses?.approve?.action==='cancel' ? [] : p.copies }, 'read').allowed;
   }
   admin(credential, action, data, { agent = false, initial = false } = {}) {
     // S23: every setting is changeable only through an administrative surface with
@@ -248,6 +265,9 @@ export class Core {
     if (agent) throw Error('permission_denied: settings are changed only with an administrator credential, never an agent credential');
     if (credential !== this.adminCredential) throw Error('permission_denied');
     if (action === 'settings') {
+      // A request must see the new settings and their tightened expiries together.
+      const ownTransaction=!this.db.isTransaction;
+      if (ownTransaction) this.db.exec('BEGIN IMMEDIATE');
       try {
         // An unknown or out-of-range setting, an empty value or an unlimited value is
         // refused at the admin call with a clear message, and the refusal is recorded
@@ -311,8 +331,10 @@ export class Core {
           if (!mutated('deployment-record-not-audited')) this.audit('deployment', { principal: 'administrator', operation: 'admin:settings' },
             { deployment_record: this.deploymentRecord() }, 'recorded');
         }
+        if (ownTransaction) this.db.exec('COMMIT');
         return resolved;
       } catch (e) {
+        if (ownTransaction) this.db.exec('ROLLBACK');
         // S81: the administrative surface records its refusal as well as returning it.
         if (!initial && !mutated('setting-refusal-not-recorded')) { try { this.audit('settings', { principal: 'administrator', operation: 'admin:settings' }, { attempted: data, error: String(e.message) }, 'refused'); } catch {} }
         throw e;
@@ -352,7 +374,7 @@ export class Core {
   // exists only for an operation that is not covered, whose change object holds nothing
   // derived from record state, so its change hash is known before any read (identity).
   // prepare never decides a permission; where an answer depends on one it asks authorize().
-  prepare(req, { state = true } = {}) {
+  prepare(req, { state = true, inputChecked = false } = {}) {
     const s = this.settings();
     const shaped = shapeRequest(req);
     if (!shaped.ok) throw Object.assign(Error('invalid_input'), { inputMessage:shaped.message });
@@ -363,11 +385,15 @@ export class Core {
     // decision; it reads again." The moment this read began is kept with what it read.
     const readEpoch = state && this.pending ? this.pending.epoch() : 0;
     const change = changeObject({ account:req.account, principal:req.principal, operation:req.operation, args:shaped.args, audience:s.audience, approvalFields:APPROVAL_FIELDS });
+    if (!s.preconditions && mutated('default-tag-not-hashed')) delete change.arguments.change_tag;
     if (mutated('principal-not-in-hash')) change.principal = 'agent-EXAMPLE-sync';
     const a = change.arguments; let entries = a.records ?? []; let copies = []; let referenceResolved = false;
     const action = mutated('write-action-from-arguments') ? (req.operation === CREATE ? 'create' : a.action ?? 'update') : actionFor(req.operation, a);
     const cov = this.coveredBy(s, req.operation);
     if (cov.any && !state) return undefined;
+    if (!inputChecked) this.#validateRequestProperties(req, a);
+    // The covered approval page also prepares the change before rendering it.
+    if (cov.any && !this.#hasServerIssuedApproverType(s, req.operation)) refuse('approver_not_authorized');
     if (cov.copied) {
       // S67/S4: this operation copies one literal source field, not an arbitrary
       // computed value. Handle has already computed the request key before this read.
@@ -387,16 +413,15 @@ export class Core {
     // S48/S65: whether a property is defined is schema for a principal established to see
     // every definition of the object type, and record state for any other principal, whose
     // validation runs after consumption and is answered execution_failed naming nothing.
-    const reads = authorize(this.sor, subject, { account:req.account, operation:req.operation, change, records:cov.copied ? [a.target] : undefined, copies }, 'read');
-    if (reads.definitions || mutated('restricted-definitions-validated-early')) {
+    if (cov.copied) {
+      const reads = authorize(this.sor, subject, { account:req.account, operation:req.operation, change, records:[a.target], copies }, 'read');
       // S65: "A validation of the request's input whose outcome depends on
       // record state runs before approval only where S60(a) holds; otherwise it runs
       // after consumption." The value a copy takes from its source is record state, so
       // it is validated here only for a principal that may read the source; for any
       // other principal the system of record validates it at the write.
-      if (!cov.copied || reads.allowed || mutated('copy-validates-unread-source')) for(const e of entries)this.sor.validateProperties(a.objectType,e.properties??{});
-      if(a.set!==undefined)this.sor.validateProperties(a.objectType,a.set);
-      if(a.properties!==undefined)this.sor.validateProperties(a.objectType,a.properties);
+      if ((reads.definitions || mutated('restricted-definitions-validated-early')) && (reads.allowed || mutated('copy-validates-unread-source')))
+        this.sor.validateProperties(a.objectType, entries[0].properties);
     }
     let records = cov.copied ? [a.target] : undefined;
     if (req.operation === QUERY) {
@@ -460,9 +485,28 @@ export class Core {
     // and that value need not have an RFC 8785 form; the hash is still total (hashTotal).
     return {change, change_hash:mutated('record-value-refused') ? hash(change) : hashTotal(change), entries, action, versions, current, records, copies, referenceResolved, readEpoch};
   }
+  #validateRequestProperties(req, args=req.args) {
+    // S48/S65: this checks visible definitions using request values alone.
+    if (!this.sor.established(req.account,req.principal,args.objectType) && !mutated('restricted-definitions-validated-early')) return;
+    for (const entry of args.records ?? []) this.sor.validateProperties(args.objectType,entry.properties??{});
+    if (args.set!==undefined) this.sor.validateProperties(args.objectType,args.set);
+    if (args.properties!==undefined) this.sor.validateProperties(args.objectType,args.properties);
+  }
   refusal(req, error, prepared, claims, details) {
+    // CAN-C and DEN-C use the same response and audit path even after preparation.
+    const lockAnswer = ['approval_cancelled','approval_denied'].includes(error);
+    const coveredLockAnswer = lockAnswer && (prepared?.covered || details?.request_key!==undefined);
+    const auditPrepared = coveredLockAnswer ? undefined : prepared;
+    const provisional = prepared;
+    if (coveredLockAnswer) {
+      const {__hash=prepared?.change_hash,request_key=prepared?.request_key,retry_after,client_action,__approved}=details??{};
+      details={__hash,request_key,retry_after,__approved,...(client_action===undefined?{}:{client_action})};
+      // Off: include preparation members in the covered lock answer.
+      if (!mutated('covered-lock-answer-includes-preparation')) prepared=undefined;
+    }
     const s = this.settings(); const approval = {error};
-    if (prepared) Object.assign(approval, {change_hash:prepared.change_hash, audience:s.audience, operation:req.operation, approver_types:s.approverTypes, max_lifetime:s.maxLifetime});
+    if (prepared) approval.change_hash=prepared.change_hash;
+    if (prepared) Object.assign(approval, {audience:s.audience, operation:req.operation, approver_types:s.approverTypes, max_lifetime:s.maxLifetime});
     // S63: only an approval_required refusal carries the change object; for an operation
     // that is not covered it is always included.
     if (prepared && (error==='approval_required' || mutated('change-on-every-refusal'))) approval.change = prepared.change;
@@ -472,17 +516,20 @@ export class Core {
       // S63/S68(1): a principal for which S60(a) does not hold gets no change and no
       // change_hash, before or after consumption; the hash is still recorded below.
       const reader=this.coveredReader(req,prepared);
-      if (mutated('covered-reader-omits-change') || (!mutated('covered-refusal-carries-change') && !reader)) { delete approval.change; delete approval.change_hash; }
+      // S30(d): an open-context cancel gives the non-reader shape even to a reader.
+      const cancel = error==='approval_required' && prepared.contextToken && req.inputResponses?.approve?.action==='cancel' && !mutated('covered-cancel-shows-change-to-reader');
+      if (cancel || mutated('covered-reader-omits-change') || (!mutated('covered-refusal-carries-change') && !reader)) { delete approval.change; delete approval.change_hash; }
     }
     if (this.pending && prepared && error==='approval_required') {
       // S68(2): the approval link is taken from the context, not from the record.
-      const url = prepared.contextToken && !mutated('context-link-from-record') ? `${this.pending.baseURL}/approve/${prepared.contextToken}` : this.pending.url(prepared.change_hash);
+      const saved=prepared.approvalInfo&&!mutated('link-outside-transaction')?prepared.approvalInfo:undefined;
+      const url = prepared.contextToken && !mutated('context-link-from-record') ? `${this.pending.baseURL}/approve/${prepared.contextToken}` : saved ? `${this.pending.baseURL}/approve/${saved.id}` : this.pending.url(prepared.change_hash);
       if (url) approval.approval_url=url;
       // S90: every approval_required refusal carries the pending record's expiry and the
       // interval at which a client sends the identical request again. For a covered
       // operation both come from the context, and the expiry is the context's.
       if (!mutated('approval-required-omits-poll-expiry')) {
-        const expiry = prepared.contextToken ? this.pending.contextExpiry(prepared.contextToken) : this.pending.pendingExpiry(prepared.change_hash);
+        const expiry = prepared.contextToken ? this.pending.contextExpiry(prepared.contextToken) : saved?.expires ?? this.pending.pendingExpiry(prepared.change_hash);
         if (expiry !== undefined) {
           approval.pending_expires = expiry;
           approval.poll_interval = Math.min(30, Math.max(1, s.maxLifetime - 1));
@@ -491,11 +538,31 @@ export class Core {
     }
     // S77: text the system of record returned never reaches the answer; sorText stays
     // out of the members, and reaches the message only under its mutation.
-    const { sorText, __hash, ...rest } = details ?? {};
+    const { sorText, __hash, __approved, ...rest } = details ?? {};
     if (details) Object.assign(approval, rest);
-    if (this.pending && MESSAGES[error] && !Object.hasOwn(approval,'message')) approval.message = MESSAGES[error](approval, this.now());
+    // S92: only a dismissed request with a surviving approval reports true.
+    // Off: omit the member, force true, or put it on another refusal.
+    if (this.pending && error==='approval_cancelled' && !mutated('approval-stands-missing'))
+      approval.approval_stands = mutated('approval-stands-always-true') || __approved===true;
+    if (this.pending && error!=='approval_cancelled' && mutated('approval-stands-on-other-refusal'))
+      approval.approval_stands = false;
+    // S59: approval_url belongs to approval_required and to no other refusal.
+    // Off: link-on-cancelled puts the stored cancellation link on approval_cancelled.
+    if (this.pending && error==='approval_cancelled' && mutated('link-on-cancelled')) {
+      const cancelled=prepared?.covered||rest.request_key!==undefined
+        ? this.db.prepare("SELECT token AS id FROM contexts WHERE request_key=? AND status='cancelled'").get(rest.request_key??prepared?.request_key)
+        : this.db.prepare("SELECT id FROM pending WHERE hash=? AND status='cancelled'").get(prepared?.change_hash);
+      if(cancelled)approval.approval_url=this.pending.baseURL+'/approve/'+cancelled.id;
+    }
+    if (this.pending && MESSAGES[error] && !Object.hasOwn(approval,'message')) approval.message = MESSAGES[error]({...approval,__approved}, this.now());
+    // Off: cancelled-message-link leaks only the URL in the human message.
+    if (this.pending && error==='approval_cancelled' && mutated('cancelled-message-link')) {
+      const row=this.db.prepare("SELECT id FROM pending WHERE principal=? AND status='cancelled' ORDER BY rowid DESC LIMIT 1").get(req.principal);
+      if(row)approval.message+=' '+this.pending.baseURL+'/approve/'+row.id;
+    }
     if (mutated('leak-sor-error-text') && sorText) approval.message = (approval.message ?? '') + ' ' + sorText;
-    if(this.pending&&prepared&&error==='approval_required'&&!mutated('no-grant-reason')) {
+    const action=req.inputResponses?.approve?.action;
+    if(this.pending&&prepared&&error==='approval_required'&&!mutated('no-grant-reason')&&action!=='decline'&&(action!=='cancel'||mutated('cancel-carries-grant-status'))) {
       // S48/S56 (S65): the `grant_status` given to a principal not established to
       // see the definitions of the object type does not depend on which definitions exist.
       const definitions=authorize(this.sor,{id:req.principal},{account:req.account,operation:req.operation,change:prepared.change},'read').definitions;
@@ -511,19 +578,54 @@ export class Core {
     }
     // S67: "The audit record carries it." Every audit entry of a covered request records
     // the request key (S67).
-    const key = prepared?.covered ? prepared.request_key : rest.request_key;
-    this.audit('refusal',req,{error,...(prepared ? {change_hash:prepared.change_hash} : __hash ? {change_hash:__hash} : {}),...(key !== undefined && !mutated('audit-omits-request-key') ? {request_key:key} : {}),...(claims && prepared ? this.details(prepared,claims) : {})},'refused');
+    const key = auditPrepared?.covered ? auditPrepared.request_key : rest.request_key;
+    // A grant charge stopped by a lock has no committed claims to audit.
+    const auditClaims = coveredLockAnswer ? mutated('covered-lock-audit-includes-claims')
+      : !lockAnswer || !claims?.grant || mutated('uncovered-lock-audit-includes-grant-claims');
+    const claimDetails=claims&&provisional&&auditClaims?this.details(provisional,claims):{};
+    this.audit('refusal',req,{error,...(this.pending && error==='approval_cancelled' && approval.client_action!==undefined ? {...this.pending.clientAction(approval.client_action),...(mutated('veto-recorded-as-person')?{approver_id:'test-person',approver_type:'person'}:{source:'connection'})} : {}),...(auditPrepared ? {change_hash:auditPrepared.change_hash} : __hash ? {change_hash:__hash} : {}),...(key !== undefined && !mutated('audit-omits-request-key') ? {request_key:key} : {}),...claimDetails},'refused');
     return {ok:false,approval};
+  }
+  #registeredIssuer(account, issuer) {
+    if (this.unavailable.registry) refuse('approval_unavailable');
+    const row = this.db.prepare('SELECT json FROM issuers WHERE account=? AND issuer=?').get(account,issuer);
+    if (!row) refuse('approval_invalid');
+    return JSON.parse(row.json);
+  }
+  #issuerKeyExpired(issuer, settings) {
+    const ttl=Math.min(settings.keyCacheSeconds,settings.removalSeconds || settings.keyCacheSeconds);
+    return issuer.cachedAt !== undefined && this.now()-issuer.cachedAt>=ttl;
+  }
+  #verifyReceiptBinding(req, parsed, issuer, key, settings, onVerified=()=>{}) {
+    const {claims:c,header:h} = parsed;
+    if (!key) refuse('approval_invalid');
+    if (!(mutated('accept-alg-none') && h.alg === 'none')) {
+      if (key.alg !== h.alg) refuse('approval_invalid');
+      if (!mutated('skip-signature')) {
+        try { if (!crypto.verify(h.alg === 'ES256' ? 'sha256' : null, Buffer.from(parsed.input), {key:crypto.createPublicKey({key,format:'jwk'}),dsaEncoding:'ieee-p1363'},parsed.signature)) refuse('approval_invalid'); } catch { refuse('approval_invalid'); }
+      }
+    }
+    onVerified(c,parsed);
+    if (!mutated('skip-issuer-scope') && (!issuer.operations.includes(req.operation) || !issuer.types.includes(c.approver.type))) refuse('approver_not_authorized');
+    if (!mutated('skip-audience') && c.aud !== settings.audience) refuse('approval_invalid');
+  }
+  #approverTypes(settings, operation) {
+    return settings.operationTypes?.[operation] ?? settings.approverTypes;
+  }
+  approverTypeAllowed(settings, operation, type) {
+    return this.#approverTypes(settings, operation).includes(type);
+  }
+  #hasServerIssuedApproverType(settings, operation) {
+    // Off: count any configured type as one the server-issued profile can issue.
+    if (mutated('covered-counts-signed-approver-types')) return this.#approverTypes(settings, operation).length > 0;
+    return this.approverTypeAllowed(settings, operation, 'person') || this.approverTypeAllowed(settings, operation, 'grant');
   }
   verify(token, req, p, onVerified=()=>{}) {
     let parsed; try { parsed = parseReceipt(token,mutated('accept-alg-none')); } catch { refuse('approval_invalid'); }
     const {claims:c,header:h} = parsed;
-    if (this.unavailable.registry) refuse('approval_unavailable');
-    let row = this.db.prepare('SELECT * FROM issuers WHERE account=? AND issuer=?').get(req.account,c.iss);
-    if (!row) refuse('approval_invalid'); let issuer = JSON.parse(row.json);
+    const issuer=this.#registeredIssuer(req.account,c.iss);
     let key = issuer.keys.find(k => k.kid === h.kid);
-    const ttl=Math.min(this.settings().keyCacheSeconds,this.settings().removalSeconds || this.settings().keyCacheSeconds);
-    const expired=issuer.cachedAt !== undefined && this.now()-issuer.cachedAt>=ttl;
+    const expired=this.#issuerKeyExpired(issuer,this.settings());
     if (!key || expired) {
       if (this.unavailable.keys) refuse('approval_unavailable');
       const updated = this.db.prepare('UPDATE issuers SET refreshed=?,refreshes=refreshes+1 WHERE account=? AND issuer=? AND refreshed<=?').run(this.now(),req.account,c.iss,this.now()-60);
@@ -534,16 +636,7 @@ export class Core {
       else if (expired) refuse('approval_unavailable');
       key = issuer.keys.find(k => k.kid === h.kid);
     }
-    if (!key) refuse('approval_invalid');
-    if (!(mutated('accept-alg-none') && h.alg === 'none')) {
-      if (key.alg !== h.alg) refuse('approval_invalid');
-      if (!mutated('skip-signature')) {
-        try { if (!crypto.verify(h.alg === 'ES256' ? 'sha256' : null, Buffer.from(parsed.input), {key:crypto.createPublicKey({key,format:'jwk'}),dsaEncoding:'ieee-p1363'},parsed.signature)) refuse('approval_invalid'); } catch { refuse('approval_invalid'); }
-      }
-    }
-    onVerified(c);
-    if (!mutated('skip-issuer-scope') && (!issuer.operations.includes(req.operation) || !issuer.types.includes(c.approver.type))) refuse('approver_not_authorized');
-    if (!mutated('skip-audience') && c.aud !== this.settings().audience) refuse('approval_invalid');
+    this.#verifyReceiptBinding(req,parsed,issuer,key,this.settings(),onVerified);
     return c;
   }
   // What an outcome row keeps beside the outcome. For a covered operation the stored
@@ -574,6 +667,10 @@ export class Core {
     if (own) this.db.exec('BEGIN IMMEDIATE');
     try {
       const applied = this.storeOutcome(p, c, outcome, extra);
+      // Off: forget a default operation's unknown approval at the S13 period,
+      // ignoring the longer documented retention floor that consumption applied.
+      if (applied && outcome==='unknown' && !p.covered && c.iss==='server' && (mutated('default-unknown-not-retained') || (mutated('unknown-dropped-without-tag') && !acceptsChangeTag(req.operation))))
+        this.db.prepare('UPDATE pending SET expires=? WHERE id=?').run(this.now()+this.settings().maxLifetime+this.settings().skew,c.jti);
       if (applied) this.audit('outcome', req, auditDetail, auditOutcome);
       if (own) this.db.exec('COMMIT');
       return applied;
@@ -621,9 +718,20 @@ export class Core {
   writeOptions(c) { return this.sor.idempotent && !mutated('idempotency-key-ignored') ? { key:c.iss + ':' + c.jti } : {}; }
   // S69/S80: the answer to an identical request whose approval was consumed, from the
   // durable outcome row alone. It runs before any read of record state, before the
-  // record-scope check of step 1 (S60(c), S69(1)) and before any grant is matched or any
+  // record-scope check of step 1 (S30) and before any grant is matched or any
   // approval record opened (S69(1)). `identity` is what the request is before any state.
-  replayIfConsumed(req, identity) {
+  replayIfConsumed(req, identity, allowResend=true) {
+    const prior=this.consumedOutcome(identity);
+    if(!prior)return undefined;
+    return identity.covered?this.coveredReplay(req,identity.request_key,prior,allowResend):this.replayAnswer(req,identity.p,undefined,prior,allowResend);
+  }
+  // S69(5)/S80: an in-progress answer keeps the time recorded at consumption.
+  inProgressOutcome(prior) {
+    return {...prior,outcome:'in_progress',at:mutated('consumption-cancel-replay-clock')?this.now():prior?.at??this.now()};
+  }
+  // The decision transaction rechecks this same durable state: another request may
+  // have consumed the approval while this one completed record-scoped step 1.
+  consumedOutcome(identity) {
     if (mutated('replay-after-state-read')) return undefined;
     if (identity.covered) {
       // S69(1): a repeat of a consumed request key never executes, matches a grant or
@@ -633,7 +741,7 @@ export class Core {
       if (!prior && !running) return undefined;
       if (mutated('covered-replay-executes')) return undefined; // the repeat falls through and runs again
       if (!running && prior.placeholder && mutated('unknown-outcome-as-approval-used')) refuse('approval_used');
-      return this.coveredReplay(req, identity.request_key, running ? { outcome:'in_progress', at:this.now() } : prior);
+      return running ? this.inProgressOutcome(prior) : prior;
     }
     // An operation that is not covered, in the server-issued profile: the approval is
     // found by the change hash (step 3), which is the request's identity. A receipt of
@@ -642,42 +750,47 @@ export class Core {
     const p = identity.p;
     if (!this.pending || !p) return undefined;
     if (mutated('replay-bare-approval-used') || mutated('grant-double-execution')) return undefined;
-    // S30: a decline or cancel response is handled where the record is looked up.
-    const act = req.inputResponses?.approve?.action;
-    if (act === 'decline' || act === 'cancel') return undefined;
+    // S30: even a veto on a consumed request returns its retained outcome.
     const prior = this.outcomeByHash(p.change_hash);
     if (!prior) return undefined;
     const running = this.inFlight.has(prior.iss + ':' + prior.jti) && !mutated('ignore-in-progress');
     if (!running && prior.placeholder && mutated('unknown-outcome-as-approval-used')) refuse('approval_used');
-    return this.replayAnswer(req, p, undefined, running ? { outcome:'in_progress', at:this.now(), grantId:prior.grantId } : prior);
+    return running ? this.inProgressOutcome(prior) : prior;
   }
   // S80: the answer to a request forbidden because its approval was consumed.
-  replayAnswer(req, p, c, row) {
+  replayAnswer(req, p, c, row, allowResend=true) {
+    // Off: S80 forbids deciding an execution's unknown outcome from later record state.
+    if (!p?.covered && row.outcome==='unknown' && mutated('unknown-decided-by-state')) {
+      const matches=p.entries.every(e=>jcsTotal(currentAt(this.sor.get(req.account,e.id)?.properties,e.properties??{}))===jcsTotal(e.properties??{}));
+      const patch={outcome:matches?'success':'execution_failed',...(matches?{changed:p.entries.length}:{})};
+      this.learnOutcome(p.change_hash,patch);row={...row,...patch};
+    }
     const grantId = c?.grant?.id ?? row.grantId;
     const grantMember = this.pending && grantId ? { grant:this.pending.grants.get(grantId) } : {};
+    const tail = acceptsChangeTag(req.operation) ? ' A new write needs a new value of the change_tag argument.' : '';
     const mark = (message, extra = {}) => ({ outcome:row.outcome, at:row.at, sent_now:false, message, ...extra });
     if (row.outcome === 'in_progress') return { ok:true, result:{ recorded_outcome:mark('The earlier request is still being carried out. Nothing was sent now. Ask again in a moment to learn the outcome.') }, ...grantMember };
     if (row.outcome === 'unknown') {
-      if (row.sent && this.sor.idempotent) {
+      if (allowResend && row.sent && this.sor.idempotent && (mutated('cancel-resends-write') || !['cancel','decline'].includes(req.inputResponses?.approve?.action))) {
         // S25: the system of record treats the keyed repeat as the same write, so the
         // server sends it again and reports the recovered outcome.
         const again = this.sor.write(req.account, p.entries, p.action, p.change.arguments.objectType, p.versions, this.writeOptions(row));
         this.storeOutcome(p, row, 'success', { sent:true, changed:again.changed, grantId });
-        return { ok:true, result:{ changed:again.changed, recorded_outcome:{ outcome:'success', at:row.at, sent_now:false, sent_again:true, message:`The write was sent again and the system of record reported the outcome of the original write. ${recordedSentence(row.at)}` } }, ...grantMember };
+        return { ok:true, result:{ changed:again.changed, recorded_outcome:{ outcome:'success', at:row.at, sent_now:false, sent_again:true, message:`The write was sent again and the system of record reported the outcome of the original write. ${recordedSentence(row.at)}${tail}` } }, ...grantMember };
       }
-      return { ok:true, result:{ recorded_outcome:mark('The outcome of the earlier approved write is not known. Nothing was sent now. If the write is still wanted, ask for it again as a new change, which needs a new approval.') }, ...grantMember };
+      return { ok:true, result:{ recorded_outcome:mark('The outcome of the earlier approved write is not known. Nothing was sent now. If the write is still wanted, ask for it again as a new change, which needs a new approval.'+tail) }, ...grantMember };
     }
     if (row.outcome === 'success' || row.outcome === 'misdirected') {
       const entries = row.outcome === 'misdirected' ? { entries:this.#appliedEntries(req, row.applied, p?.entries) } : {};
-      return { ok:true, result:{ changed:row.changed, ...entries, recorded_outcome:mark(recordedSentence(row.at)) }, ...grantMember };
+      return { ok:true, result:{ changed:row.changed, ...entries, recorded_outcome:mark(recordedSentence(row.at)+tail) }, ...grantMember };
     }
     // S17: a recorded `partial` is a result, so the replay of it is a result too
     // (S17), and it carries the same outcome and per-entry outcomes it was recorded with.
-    if (row.outcome === 'partial') return { ok:true, result:{ outcome:'partial', changed:row.changed, entries:row.entries, recorded_outcome:mark(recordedSentence(row.at)) }, ...grantMember };
+    if (row.outcome === 'partial') return { ok:true, result:{ outcome:'partial', changed:row.changed, entries:row.entries, recorded_outcome:mark(recordedSentence(row.at)+tail) }, ...grantMember };
     // A recorded conflict or execution_failed remains a refusal (S65, S80). Section 7: its
     // `recorded_outcome` object carries the same `message` the refusal does.
     const base = this.pending && MESSAGES[row.outcome] ? MESSAGES[row.outcome](row) + ' ' : '';
-    const message = base + recordedSentence(row.at);
+    const message = base + recordedSentence(row.at)+tail;
     const readOutcome = mutated('recorded-outcome-omits-message') ? { outcome:row.outcome, at:row.at, sent_now:false } : { outcome:row.outcome, at:row.at, sent_now:false, message };
     const answer = this.refusal(req, row.outcome, p, c, { recorded_outcome:readOutcome, message });
     return { ...answer, ...grantMember };
@@ -688,7 +801,7 @@ export class Core {
   // and no change_hash (S68(1)); a reader gets the stored change's hash. The message
   // says that nothing was sent now and that a new write needs a new value of the
   // distinguishing argument (S69(2)).
-  coveredReplay(req, request_key, row) {
+  coveredReplay(req, request_key, row, allowResend=true) {
     const grantMember = this.pending && row.grantId ? { grant:this.pending.grants.get(row.grantId) } : {};
     const reader = row.change ? this.coveredReader(req, { change:row.change, records:row.records, copies:row.copies ?? [] }) : false;
     const base = { request_key, ...(reader ? { change_hash:row.change_hash } : {}) };
@@ -696,7 +809,7 @@ export class Core {
     const mark = message => ({ outcome:row.outcome, at:row.at, sent_now:false, message });
     if (row.outcome === 'in_progress') return { ok:true, result:{ ...base, recorded_outcome:mark('The earlier request is still being carried out. Nothing was sent now. Ask again in a moment to learn the outcome.') }, ...grantMember };
     if (row.outcome === 'unknown') {
-      if (row.sent && this.sor.idempotent && !mutated('covered-unknown-repeat-without-idempotency')) {
+      if (allowResend && row.sent && this.sor.idempotent && !mutated('covered-unknown-repeat-without-idempotency') && (mutated('cancel-resends-write') || !['cancel','decline'].includes(req.inputResponses?.approve?.action))) {
         // S69(3) applies S25 unchanged: where the record treats the keyed repeat as the
         // same write, send that stored write again and report the recovered outcome.
         const p = { covered:true, request_key, change:row.change, change_hash:row.change_hash, records:row.records ?? null, entries:row.entries, action:row.action, versions:structuredClone(row.versions ?? {}), copies:row.copies ?? [] };
@@ -729,27 +842,64 @@ export class Core {
   // execution starts." The same transaction writes the outcome as unknown, so a crash at
   // any later point leaves a recorded (unknown) outcome for the identical request (S25,
   // S69(3), S80), and marks the execution as running on this instance.
-  consume(req, p, c) {
+  consume(req, p, c, receipt) {
     if (this.unavailable.store) refuse('approval_unavailable');
     this.sor.hit('before-consume',{req,p,c});
     const writeKey = this.#writeKey(p, c); let marked = false;
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      this.sor.hit('before-grant-charge',{req,p,c});
+      // An outcome recorded since lookup. No switch: the record-status re-check below and the
+      // grant unit's own checks catch the same races, so this check cannot be isolated.
+      if (this.consumedOutcome({covered:p.covered,request_key:p.request_key,p}))
+        throw RECHECK_CONSUMPTION;
+      if (c.iss==='server' && this.pending && !c.grant) {
+        const record=this.db.prepare('SELECT status,hash,context,claims FROM pending WHERE id=?').get(c.jti);
+        const ctx=p.covered ? this.pending.contextOf(p.contextToken) : undefined;
+        // Off: ignore the approval status, the S85 binding or the context expiry, respectively.
+        if (!record || (!mutated('consumption-ignores-record-status') && record.status!=='approved') ||
+            record.hash!==p.change_hash ||
+            JSON.stringify(JSON.parse(record.claims))!==JSON.stringify(c) ||
+            (!mutated('consumption-ignores-binding') && !this.pending.approvalBinds(c)) ||
+            (p.covered && (record.context!==p.contextToken || ctx?.status!=='open' || ctx.request_key!==p.request_key ||
+              (!mutated('consumption-ignores-context-expiry') && ctx.expires<=this.now()))))
+          throw RECHECK_CONSUMPTION;
+      }
+      // Server grants issue fresh claims when the grant unit charges. Other receipts
+      // must still pass step 7 with the settings in force inside this transaction.
+      // Off: skip step 7 only inside the consumption transaction.
+      if (!(c.iss==='server' && c.grant) && !mutated('skip-expiry') &&
+          !mutated('consumption-ignores-time-checks') && !this.approvalTimeValid(c))
+        throw RECHECK_CONSUMPTION;
+      // S13: use only the registered, current key inside the transaction. If the
+      // cache needs a refresh, the ordinary verification on the next pass handles it.
+      const settings=this.settings();
+      if (receipt && !mutated('consumption-ignores-signed-authority')) {
+        try {
+          const issuer=this.#registeredIssuer(req.account,c.iss);
+          if (this.#issuerKeyExpired(issuer,settings)) throw RECHECK_CONSUMPTION;
+          const key=issuer.keys.find(k=>k.kid===receipt.header.kid);
+          this.#verifyReceiptBinding(req,receipt,issuer,key,settings);
+        } catch(e) {
+          if (e instanceof Refusal) throw RECHECK_CONSUMPTION;
+          throw e;
+        }
+      }
+      // Off: skip the account's step 9 re-check inside consumption for every approval type.
+      if (!mutated('consumption-ignores-account-approver-type') &&
+          ((p.covered && !this.#hasServerIssuedApproverType(settings, req.operation)) ||
+            (!mutated('skip-approver-type') && !this.approverTypeAllowed(settings,req.operation,c.approver.type))))
+        throw RECHECK_CONSUMPTION;
       if (!mutated('skip-single-use') && this.db.prepare('SELECT 1 FROM used WHERE issuer=? AND jti=?').get(c.iss,c.jti)) {
         // S80: while the outcome is held the repeat gets the recorded outcome; a bare
         // approval_used is given only where the server no longer holds it.
         if (mutated('replay-bare-approval-used')) refuse('approval_used');
-        const key = c.iss + ':' + c.jti;
-        if (!mutated('ignore-in-progress') && this.inFlight.has(key)) throw Object.assign(Error('recorded'),{ recorded:{ outcome:'in_progress', at:this.now() } });
+        const key = this.#writeKey(p,c);
         const row = this.outcomeByJti(c.iss, c.jti);
+        if (!mutated('ignore-in-progress') && this.inFlight.has(key)) throw Object.assign(Error('recorded'),{ recorded:this.inProgressOutcome(row) });
         if ((!row || row.placeholder) && mutated('unknown-outcome-as-approval-used')) refuse('approval_used');
         throw Object.assign(Error('recorded'),{ recorded:row ?? { outcome:'unknown', at:this.now() } });
       }
-      if(c.iss==='server'&&this.pending) {
-        const record=this.pending.get(c.jti);
-        if(record&&['denied','cancelled'].includes(record.status))throw Object.assign(Error(record.status),{code:'approval_'+record.status,details:{retry_after:Math.max(0,record.expires-this.now())}});
-      }
-      this.sor.hit('before-grant-charge',{req,p,c});
       if (c.iss==='server'&&c.grant) this.pending.grants.charge(req,p,c);
       else if (c.grant) {
         const g = c.grant; const count = p.change.resolved?.count ?? (Array.isArray(p.change.arguments.records) ? p.change.arguments.records.length : (req.operation === CREATE ? 1 : undefined));
@@ -799,8 +949,9 @@ export class Core {
   // of the consumption and outcome records. Every consumption and outcome record also
   // carries the deployment record's `config_hash` in force (S87).
   details(p,c) { return { change_hash:p.change_hash, ...(p.covered && !mutated('audit-omits-request-key') ? {request_key:p.request_key} : {}), receipt_id:c.jti, issuer:c.iss, approver_type:c.approver.type, approver_id:c.approver.id, ...(c.grant ? {grant_id:c.grant.id,...(c.grant.shape?{grant_shape:c.grant.shape}:{})} : {}), ...(c.policy ? {policy:c.policy} : {}), ...(mutated('consumption-omits-config-hash') ? {} : {config_hash:this.configHash()}) }; }
-  handle(req) {
-    let p,c,request_key;
+  handle(req) { return this.#handle(req,0); }
+  #handle(req, consumptionRepeats) {
+    let p,c,request_key,receipt;
     try {
       const s = this.settings();
       // ---- shape. One parse of what the transport received; no state, no hash.
@@ -821,8 +972,6 @@ export class Core {
       // ordinary step 1 permission_denied above still comes first for a principal that
       // may not write at all.
       const cov = this.coveredBy(s, req.operation);
-      if (cov.any && !s.preconditions && !mutated('query-allowed-in-default'))
-        refuse(mutated('query-default-refusal-permission-denied')?'permission_denied':'approver_not_authorized');
       // Step 2, S3/S4/S65: what shapeRequest refused. S63: `invalid_input` "arises before
       // a hash is computed and carries none"; Section 7: "Its `message` names what was
       // invalid."
@@ -831,6 +980,8 @@ export class Core {
         throw invalidInput({ message:shaped.message });
       }
       req = shaped;
+      if (!s.preconditions && Object.hasOwn(req.args,'change_tag') && mutated('default-tag-refused'))
+        throw invalidInput({message:'The distinguishing argument is not accepted.'});
       // Step 1 with the request's arguments, still from the permission model alone: the
       // principal's field-level write (S60(c)) and, for a query, its record scope.
       // S60(c)/S72 (cold read, finding 10), covered mode only: the scope also governs
@@ -844,62 +995,72 @@ export class Core {
       // outcome and the context answers of S30 and S68(5) — is given from it before
       // prepare reads any state.
       const covered = cov.any && !!s.preconditions;
+      const profileOff = cov.any && ((!s.preconditions && !mutated('query-allowed-in-default')) ||
+        (covered && !mutated('covered-lists-issuers') && !this.pending));
+      const noServerIssuedType = covered && !this.#hasServerIssuedApproverType(s, req.operation);
+      const keyChange = covered ? changeObject({ account:req.account, principal:req.principal, operation:req.operation, args:req.args, audience:s.audience, approvalFields:APPROVAL_FIELDS }) : undefined;
+      // S72 precedes the remaining checks when a query can use the profile.
+      if (covered && (!(profileOff || noServerIssuedType) || mutated('query-domain-before-s66')) && req.operation === QUERY &&
+          !mutated('query-runs-before-domain-check') &&
+          !authorize(this.sor,subject,{account:req.account,operation:req.operation,change:keyChange},'read').allowed)
+        refuse('permission_denied');
+      if (covered && !profileOff) request_key = this.requestKey(keyChange);
+      const responseAction=req.inputResponses?.approve?.action;
+      const responding=['cancel','decline'].includes(responseAction);
+      const checkInput=()=>{
+        try { this.#validateRequestProperties(req); }
+        catch(e) { throw e.code?e:this.#inputRefusal(e); }
+      };
+      // Off: let a covered cancel or decline answer before validating request properties.
+      const lateResponseInput=mutated('covered-response-before-input-check') && covered && !profileOff && responding &&
+        !req.receiptFault && req.token===undefined && !noServerIssuedType;
+      if (!lateResponseInput) checkInput();
+      // Off: answer several receipts with S5 before S66.
+      if (covered && req.receiptFault && mutated('covered-multiple-receipts-check-s5-first')) refuse('approval_invalid');
+      if (profileOff)
+        refuse(!s.preconditions && mutated('query-default-refusal-permission-denied')?'permission_denied':'approver_not_authorized');
       if (covered) {
-        const keyChange = changeObject({ account:req.account, principal:req.principal, operation:req.operation, args:req.args, audience:s.audience, approvalFields:APPROVAL_FIELDS });
-        // S66 (item 6): where the server does not offer the server-issued profile for a
-        // covered operation, S66's `approver_not_authorized` is the answer for every
-        // request and, for a query, "takes precedence over S72": it comes before the
-        // read-domain check, for a principal that holds the operation's write permission
-        // (that ordinary step 1 refusal is above). It reads no record state. Off:
-        // query-domain-before-s66 runs the S72 check first.
-        if (!mutated('covered-lists-issuers') && !this.pending && !mutated('query-domain-before-s66')) refuse('approver_not_authorized');
-        // S72: this ordinary step 1 refusal precedes the request key, every context
-        // answer and, above all, evaluation of the query or of its selection limit.
-        if (req.operation === QUERY && !mutated('query-runs-before-domain-check') && !authorize(this.sor, subject, { account:req.account, operation:req.operation, change:keyChange }, 'read').allowed) refuse('permission_denied');
-        // S66: a covered operation cannot be approved through an organization's issuer.
-        // S67 (cold read, finding 12): the request key and "a refusal carries
-        // `request_key` wherever the server computed one" are requirements of the
-        // server-issued profile. A server that does not offer that profile for the
-        // operation computes no request key, so this refusal comes before the key and
-        // carries none; every refusal after the key is computed carries it (see the
-        // catch at the end of handle). It also comes before the record-scope check, the
-        // only step 1 check that reads record state (S60(c), S66).
-        if (!mutated('covered-lists-issuers') && !this.pending) refuse('approver_not_authorized');
-        request_key = this.requestKey(keyChange);
+        // S66 applies to presented receipts of any cardinality before S5.
         if (!mutated('covered-lists-issuers')) {
-          if (!(s.operationTypes?.[req.operation] ?? s.approverTypes).length) refuse('approver_not_authorized');
-          if (req.receiptFault) refuse('approval_invalid');
-          if (req.token !== undefined) refuse('approver_not_authorized');
+          if (noServerIssuedType) refuse('approver_not_authorized');
+          if (req.receiptFault || req.token !== undefined) refuse('approver_not_authorized');
         }
       } else {
         // An operation that is not covered holds nothing derived from record state, so
         // its change object and change hash are complete here (step 2), before any read.
-        p = this.#prepared(req, { state:false });
+        p = this.#prepared(req, { state:false,inputChecked:true });
         // S5: more than one receipt is refused before any record state is read.
         if (req.receiptFault) refuse('approval_invalid');
       }
+      const checkScope=()=>{
+        if (mayWrite.needsState && !authorize(this.sor, subject, writeRequest, 'write', { resolve:id => resolveIdentifier(this.sor, req.account, id) }).allowed)
+          throw Object.assign(new Refusal('permission_denied'), { stepOne:true });
+      };
       // ---- replay (S69, S80), before any read of record state.
       const replayed = this.replayIfConsumed(req, { covered, request_key, p });
       if (replayed) return replayed;
-      // S30/S68(5)/S70: a veto, a denial and a cancellation are answered from the context,
-      // "whether or not record state changed" (S68(5)), so they too come before the one
-      // step 1 check that reads record state (S68(5), S72).
+      // S60(c)/S78: record-scoped step 1 precedes every context answer.
+      // S30 gives every response the ordinary ordering, including consumed replay.
+      const lateScope=(covered && mutated('covered-prelude-before-scope')) || (responseAction==='cancel' && mutated('cancel-before-step1'));
+      if(!lateScope)checkScope();
       if (covered && !mutated('context-answers-after-state-read')) this.pending.coveredPrelude(req, request_key);
-      // ---- scope. S60(c): where the write permission is scoped by record, an update, a
-      // delete or an association on a missing record gets the same step 1 refusal as a
-      // record outside the scope, unless the principal may read it, in which case S64
-      // applies. A create is never refused here. This is the one permission decision
-      // that reads record state, through the single resolveIdentifier.
-      // It is still the ordinary step 1 refusal: it carries nothing the later steps
-      // computed (no change hash, no request key).
-      if (mayWrite.needsState && !authorize(this.sor, subject, writeRequest, 'write', { resolve:id => resolveIdentifier(this.sor, req.account, id) }).allowed)
-        throw Object.assign(new Refusal('permission_denied'), { stepOne:true });
-      if (covered && mutated('context-answers-after-state-read')) this.pending.coveredPrelude(req, request_key);
+      if (lateResponseInput) checkInput();
+      // S30: a default operation's hash is already complete without record state.
+      if (!covered && this.pending && responding) this.pending.lookup(req,p);
+      if(lateScope)checkScope();
       // ---- prepare and approval. A read that began before the record it would replace
       // was created, rendered or decided is made again (S67).
       for (let attempt = 0; ; attempt++) {
-        p = this.#prepared(req, { state:true }, () => { p = undefined; });
+        p = this.#prepared(req, { state:true,inputChecked:true }, () => { p = undefined; });
+        // Settings may have changed during the record-state read. Stop before lookup
+        // can answer from the context or change it.
+        if (covered && !this.#hasServerIssuedApproverType(this.settings(), req.operation)) {
+          p = undefined;
+          refuse('approver_not_authorized');
+        }
         p.covered = covered; if (covered) p.request_key = request_key;
+        // Off: defer S30/S68(5)'s stored answer until after the record-state read.
+        if (covered && mutated('context-answers-after-state-read')) this.pending.coveredPrelude(req, request_key);
         if (req.effects && Object.keys(req.effects).length) throw invalidInput({ message:'The request carries inputs outside the change object, which cannot be approved, so the change was refused.' });
         if (req.receiptFault) refuse('approval_invalid');
         try {
@@ -907,21 +1068,47 @@ export class Core {
           else if (req.token === undefined) {
             if (mutated('approval-field-authorizes') && req.args?.confirmation) c = {iss:ISSUER,jti:crypto.randomUUID(),iat:this.now(),exp:this.now()+300,change_hash:p.change_hash,approver:{type:'person',id:'agent'}};
             else refuse('approval_required');
-          } else c = this.verify(req.token,req,p,claims=>{c=claims;});
+          } else c = this.verify(req.token,req,p,(claims,parsed)=>{c=claims;receipt=parsed;});
           break;
         } catch (e) {
           if (!e.reread) throw e;
           if (attempt >= 2) refuse('approval_unavailable');
         }
       }
-      if (!mutated('skip-expiry') && (c.iat > this.now()+this.expirySkew(c) || this.now() >= c.exp+this.expirySkew(c) || c.exp-c.iat > s.maxLifetime)) refuse('approval_expired');
+      // Covered lookup handles failed time checks as expired unused. A change after
+      // that lookup is handled by the consumption re-check, through the same lookup.
+      if ((!covered || mutated('covered-expired-approval-refused')) &&
+          !mutated('skip-expiry') && !this.approvalTimeValid(c)) refuse('approval_expired');
       if (!mutated('skip-hash-compare') && c.change_hash !== p.change_hash) refuse('approval_mismatch');
-      if (!mutated('skip-approver-type') && !(s.operationTypes?.[req.operation] ?? s.approverTypes).includes(c.approver.type)) refuse('approver_not_authorized');
+      if (!mutated('skip-approver-type') && !this.approverTypeAllowed(s,req.operation,c.approver.type)) refuse('approver_not_authorized');
       // ---- consume.
       let authorization;
-      try {authorization=this.consume(req,p,c);}catch(e){
-        if(e.recorded) return this.replayAnswer(req,p,c,e.recorded);
-        if(e.code==='server_grant_unavailable') { this.pending.releaseExempt?.(c); return this.pending.grantFallback(req,p,c); }
+      try {authorization=this.consume(req,p,c,receipt);}catch(e){
+        if(e===RECHECK_CONSUMPTION) {
+          if(consumptionRepeats<CONSUMPTION_REPEATS) return this.#handle(req,consumptionRepeats+1);
+          if (!mutated('consumption-bound-ignores-outcome')) {
+            // Off: allow an idempotent resend when replaying at the consumption repeat bound.
+            const allowResend=mutated('consumption-bound-allows-resend');
+            const replayed=this.replayIfConsumed(req,{covered,request_key,p},allowResend);
+            if (replayed) return replayed;
+            if (receipt) {
+              const prior=this.outcomeByJti(c.iss,c.jti);
+              if (prior?.change_hash===p.change_hash) {
+                const running=this.inFlight.has(this.#writeKey(p,c)) && !mutated('ignore-in-progress');
+                return this.replayAnswer(req,p,c,running?this.inProgressOutcome(prior):prior,allowResend);
+              }
+            }
+          }
+          c=undefined;
+          // Off: answer from the stale lookup at the bound without retrying or consuming.
+          if (mutated('consumption-repeat-uses-stale-lookup')) refuse('approval_required');
+          refuse('approval_unavailable');
+        }
+        if(e.recorded) return p.covered?this.coveredReplay(req,p.request_key,e.recorded):this.replayAnswer(req,p,c,e.recorded);
+        // Each failed grant is excluded on every later pass, so only the finite
+        // set of matching grant candidates can take this fallback.
+        if(e.code==='server_grant_unavailable')
+          return this.#handle({...req,excludeGrants:[...(req.excludeGrants??[]),c.grant.id]},consumptionRepeats);
         throw e;
       }
       const grantMember=c.iss==='server'&&c.grant?{grant:this.pending.grants.get(c.grant.id)}:{};
@@ -966,7 +1153,10 @@ export class Core {
             }
           }
           this.#markSent(p,c);
-          written = this.sor.write(req.account,p.entries,p.action,p.change.arguments.objectType,p.versions,this.writeOptions(c));
+          written = this.sor.write(req.account,p.entries,p.action,p.change.arguments.objectType,p.versions,{
+            ...this.writeOptions(c),
+            ...(!p.covered && mutated('default-tag-sent-to-sor') && Object.hasOwn(p.change.arguments,'change_tag') ? {change_tag:p.change.arguments.change_tag} : {}),
+          });
         } catch (e) {
           // The approval stays consumed whatever the outcome (S64, S65). S17
           // (S77, S17): a request whose entries partly succeeded has the result outcome
@@ -1004,7 +1194,7 @@ export class Core {
             // S25: where the system of record offers no way to treat a repeat as the same
             // write, the answer says the outcome is unknown and that a new write needs a
             // new approval.
-            const message='The approved change was sent, but the system of record did not report whether it was made. It is not sent again; if the change is still wanted, ask for it again as a new change, which needs a new approval.';
+            const message='The approved change was sent, but the system of record did not report whether it was made. It is not sent again; if the change is still wanted, ask for it again as a new change, which needs a new approval.'+(acceptsChangeTag(req.operation)?' A new write needs a new value of the change_tag argument.':'');
             return {ok:true,result:{outcome:'unknown',message},...grantMember};
           }
           const answer=this.refusal(req,outcome,p,c,e.sorText?{sorText:e.sorText}:undefined);
@@ -1029,9 +1219,11 @@ export class Core {
         return {ok:true,result,...grantMember};
       } finally { this.inFlight.delete(writeKey); }
     } catch (e) {
-      if (e.recorded) return p?.covered ? this.coveredReplay(req,p.request_key,e.recorded) : this.replayAnswer(req,p,undefined,e.recorded);
-      if (e.stepOne) return this.refusal(req,e.code);
-      const code = e instanceof Refusal || (this.pending && ['approval_required','approval_denied','approval_cancelled','approval_limit_reached','approval_used'].includes(e.code)) ? e.code : 'approval_unavailable';
+      if (e.recorded) return request_key!==undefined ? this.coveredReplay(req,request_key,e.recorded) : this.replayAnswer(req,p,undefined,e.recorded);
+      if (e.prepared) p=e.prepared;
+      if (e.stepOne) return this.refusal(req,e.code,undefined,undefined,
+        request_key!==undefined&&!mutated('covered-early-refusal-omits-request-key')?{request_key}:undefined);
+      const code = e instanceof Refusal || (this.pending && ['approval_required','approval_denied','approval_cancelled','approval_limit_reached','approval_used','approval_expired'].includes(e.code)) ? e.code : 'approval_unavailable';
       // S63: `invalid_input` "arises before a hash is computed and carries none".
       if (code === 'invalid_input' && !mutated('effects-refused-after-hash')) p = undefined;
       // S67 (cold read, finding 12): "For a covered operation a refusal carries
@@ -1041,6 +1233,7 @@ export class Core {
       // has no prepared change to take it from, so it is added here. It does not depend
       // on record state.
       const details = request_key !== undefined && !p?.covered && !mutated('covered-early-refusal-omits-request-key') ? { ...e.details, request_key } : e.details;
+      if(consumptionRepeats && code==='approval_cancelled' && mutated('consumption-cancel-omits-action'))delete details?.client_action;
       return this.refusal(req,code,p,c,details);
     }
   }
@@ -1052,10 +1245,13 @@ export class Core {
       // S60(i): a read of record state that did not complete is approval_unavailable,
       // never invalid_input, and nothing is consumed.
       if (e.code && !(mutated('read-failure-plain-error') && e.code==='approval_unavailable')) throw e;
-      if (mutated('invalid-input-no-reason')) refuse('invalid_input');
-      if (e.invalid?.length) throw invalidInput({invalid:e.invalid,message:`The system of record does not define ${e.invalid.length===1?'this property':'these properties'}: ${e.invalid.join(', ')}. The change was refused.`});
-      throw invalidInput({message:e.inputMessage ?? INPUT_KINDS[e.message] ?? UNSERIALIZABLE});
+      throw this.#inputRefusal(e);
     }
+  }
+  #inputRefusal(e) {
+    if (mutated('invalid-input-no-reason')) return new Refusal('invalid_input');
+    if (e.invalid?.length) return invalidInput({invalid:e.invalid,message:`The system of record does not define ${e.invalid.length===1?'this property':'these properties'}: ${e.invalid.join(', ')}. The change was refused.`});
+    return invalidInput({message:e.inputMessage ?? INPUT_KINDS[e.message] ?? UNSERIALIZABLE});
   }
 }
 export function mcpResult(result) {

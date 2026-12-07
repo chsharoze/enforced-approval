@@ -107,8 +107,8 @@ export function cases({helpers:{setup,req,ask,browser,grant},call,A,sdk}) {
         assert(!elicited[0].message.includes('/approve/'),'the elicitation message does not repeat the link');
         assert(String(elicited[0].url).startsWith('http'),'the link travels in the elicitation, not the message');
         const refusal=JSON.parse(result.content[0].text);
-        assert.equal(elicited[0].message,refusal.message,'the elicitation text is the refusal message');
-        assert(!refusal.message.includes('Approval page: '));
+        assert.equal(elicited[0].message,refusal.message.replace(' Approval page: '+refusal.approval_url,''),'the elicitation text is the refusal message without its link sentence');
+        assert(refusal.message.includes('Approval page: '+refusal.approval_url),'the refusal after an elicitation includes the link');
       });
       // Without an elicitation the refusal message includes the link itself.
       await sdk(f,'server',async(client,elicited)=>{

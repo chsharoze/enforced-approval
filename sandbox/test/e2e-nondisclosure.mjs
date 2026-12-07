@@ -35,7 +35,7 @@ import net from 'node:net';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Sor } from '../src/sor.mjs';
-import { OP, QUERY, CREATE } from '../src/core.mjs';
+import { OP, QUERY, CREATE, hash } from '../src/core.mjs';
 const here = fileURLToPath(new URL('..', import.meta.url));
 const account = 'acct-EXAMPLE-0001', principal = 'agent-EXAMPLE-sync';
 const DELETE = 'mcp:tools/call:delete_records', HTTP = 'http:PATCH:/records';
@@ -218,12 +218,17 @@ async function compareReadRecord(label, channel) {
 // channels: the MCP connector and the HTTP mapping.
 async function compareScopedRefusal(label, channel, db, operation, fieldLevel) {
   const id = fieldLevel ? 'rec-EXAMPLE-nd-scope-field' : 'rec-EXAMPLE-nd-scope-record';
+  let requestKey;
   withSor(db, s => {
     s.db.exec('DELETE FROM write_scopes; DELETE FROM record_permissions; DELETE FROM read_fields;');
     for (const op of OPS) s.permission(account, principal, op, true, true);
     s.recordWriteScope(account, principal);
     if (fieldLevel) s.fieldPermission(account, principal, operation, '/owner', false, 'read');
     else s.recordPermission(account, principal, id, false, false);
+    // S67 retains an already computed key on this refusal; it depends only on the
+    // request. S60(c)'s byte-identical present/absent comparison below is unchanged.
+    const settings=JSON.parse(s.db.prepare('SELECT json FROM settings WHERE id=1').get().json);
+    if(settings.preconditions)requestKey=hash({v:2,audience:settings.audience,account,principal,operation,arguments:args.update(id)});
   });
   seed(db, id, { owner: 'nd-secret', lifecycle_stage: 'lead' });
   const present = await channel.update(id);
@@ -232,7 +237,8 @@ async function compareScopedRefusal(label, channel, db, operation, fieldLevel) {
   const what = fieldLevel ? 'field-level' : 'record-level';
   check(`${label} ${what} read denial: present and absent are permission_denied`, errorOf(present) === 'permission_denied' && errorOf(absent) === 'permission_denied', `${errorOf(present)}, ${errorOf(absent)}`);
   check(`${label} ${what} read denial: the whole answer is byte-identical`, normalize(present) === normalize(absent), JSON.stringify([present, absent]).slice(0, 400));
-  check(`${label} ${what} read denial: the answer is only {"error":"permission_denied"}`, [present, absent].every(a => JSON.stringify(Object.keys(payloadOf(a)).sort()) === '["error"]'), JSON.stringify([payloadOf(present), payloadOf(absent)]).slice(0, 300));
+  const members=requestKey===undefined?'["error"]':'["error","request_key"]';
+  check(`${label} ${what} read denial: exact refusal members and the computed request key (S67)`, [present, absent].every(a => JSON.stringify(Object.keys(payloadOf(a)).sort()) === members && payloadOf(a).request_key===requestKey), JSON.stringify([payloadOf(present), payloadOf(absent)]).slice(0, 300));
   check(`${label} ${what} read denial: no approval link, no change_hash and no record content`, [present, absent].every(a => !Object.hasOwn(payloadOf(a), 'approval_url') && !hasMember(payloadOf(a), 'change_hash') && !/nd-secret|lifecycle_stage/.test(JSON.stringify(payloadOf(a)))), JSON.stringify([payloadOf(present), payloadOf(absent)]).slice(0, 300));
 }
 // S78/S77: read_record refuses the record the principal may not read, and an identifier

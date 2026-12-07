@@ -6,8 +6,8 @@ authors:
   - family-names: Iftikhar
     given-names: Sharoze
     orcid: "https://orcid.org/0009-0007-6846-939X"
-version: "0.2.0"
-date-released: "2026-11-26"
+version: "0.3.0"
+date-released: "2026-12-07"
 license: Apache-2.0
 abstract: >-
   This draft specification states the rules a server follows to refuse an AI agent's write unless an
@@ -24,6 +24,7 @@ keywords:
   - human in the loop
   - audit
   - specification
+# The DOI below is the concept DOI, which always points to the latest archived version.
 doi: 10.5281/zenodo.24379987
 url: "https://enforcedapproval.org"
 repository-code: "https://github.com/chsharoze/enforced-approval"

@@ -91,12 +91,12 @@ try {
     const calls = toolCalls(log.slice(mark));
     const first = responseTo(log.slice(mark), calls[0]?.msg.id);
     observed(`elicitation client, accept-only: the first answer was ${first?.msg.result?.resultType ?? (first?.msg.result ? 'complete result' : 'error')} with inputRequests keys ${JSON.stringify(Object.keys(first?.msg.result?.inputRequests ?? {}))}`);
-    observed(`elicitation client, accept-only: the client retried by itself after the handler answered accept: ${calls.length === 2}; retry id ${JSON.stringify(calls[1]?.msg.id)} vs first id ${JSON.stringify(calls[0]?.msg.id)} (fresh id: ${calls[1]?.msg.id !== calls[0]?.msg.id})`);
+    observed(`elicitation client, accept-only: the client retried by itself after each accept until the bound: ${calls.length === 4}; retry id ${JSON.stringify(calls[1]?.msg.id)} vs first id ${JSON.stringify(calls[0]?.msg.id)} (fresh id: ${calls[1]?.msg.id !== calls[0]?.msg.id})`);
     observed(`elicitation client, accept-only: retry arguments byte-identical: ${JSON.stringify(calls[1]?.msg.params?.arguments) === JSON.stringify(calls[0]?.msg.params?.arguments)}`);
     observed(`elicitation client, accept-only: retry sends inputResponses=${JSON.stringify(calls[1]?.msg.params?.inputResponses)} requestState=${JSON.stringify(calls[1]?.msg.params?.requestState ?? null)} _meta keys=${JSON.stringify(Object.keys(calls[1]?.msg.params?._meta ?? {}))}`);
-    observed(`elicitation client, accept-only: while the approval is still pending the client stops after ${calls.length} requests (1 retry); it does not poll. Final result isError=${r.isError} error=${ref(r)?.error}`);
-    observed(`elicitation client, accept-only: the elicitation carried the link in url and not in the message (message has link: ${String(seen.at(-1)?.message).includes('/approve/')}); the refusal after the answer does not repeat the link (message has link: ${String(ref(r)?.message).includes('/approve/')})`);
-    check('accept is only a signal to look again (S21): no write, still approval_required', count() === before && ref(r)?.error === 'approval_required');
+    observed(`elicitation client, accept-only: while the approval is still pending the client stops after ${calls.length} requests (3 retries); it does not poll. Final result isError=${r.isError} error=${ref(r)?.error}`);
+    observed(`elicitation client, accept-only: the elicitations carried the link in url and not in the message (last message has link: ${String(seen.at(-1)?.message).includes('/approve/')}); the bounded refusal includes the link (message has link: ${String(ref(r)?.message).includes('/approve/')})`);
+    check('accept is only a signal to look again (S21): three elicitations, bounded refusal with its link, no write', count() === before && calls.length === 4 && seen.length === 3 && seen.every(e => !e.message.includes(e.url)) && ref(r)?.error === 'approval_required' && ref(r).message.includes('Approval page: ' + ref(r).approval_url));
   }
   // 3. The person approves on the page; the handler answers accept.
   {
@@ -127,10 +127,18 @@ try {
     const r = await client.callTool({ name: 'manage_records', arguments: args(owner) });
     const calls = toolCalls(log.slice(mark));
     observed(`${action} answer: the client retried once with inputResponses=${JSON.stringify(calls[1]?.msg.params?.inputResponses)}; final result error=${ref(r)?.error}`);
-    check(`${action} voids the request (S30): no write, approval_cancelled`, count() === before && ref(r)?.error === 'approval_cancelled', JSON.stringify(ref(r) ?? r).slice(0, 200));
+    if (action === 'decline') {
+      check(`${action} voids the request (S30): no write, approval_cancelled with client_action`, count() === before && ref(r)?.error === 'approval_cancelled' && ref(r)?.client_action === action, JSON.stringify(ref(r) ?? r).slice(0, 200));
+    } else {
+      check('cancel leaves approval pending (S30): no write, approval_required with its link', count() === before && ref(r)?.error === 'approval_required' && typeof ref(r)?.approval_url === 'string' && ref(r).message.includes(ref(r).approval_url), JSON.stringify(ref(r) ?? r).slice(0, 200));
+    }
     mode = 'accept-only'; const prompts = seen.length;
     const later = await client.callTool({ name: 'manage_records', arguments: args(owner) });
-    check(`${action} stays in force for the change until the record expires: no new elicitation, still approval_cancelled`, seen.length === prompts && ref(later)?.error === 'approval_cancelled', JSON.stringify(ref(later) ?? later).slice(0, 200));
+    if (action === 'decline') {
+      check(`${action} stays in force for the change until the record expires: no new elicitation, still approval_cancelled with the stored client_action`, seen.length === prompts && ref(later)?.error === 'approval_cancelled' && ref(later)?.client_action === action, JSON.stringify(ref(later) ?? later).slice(0, 200));
+    } else {
+      check('cancel leaves the remaining two elicitations available before the pending refusal (S91)', seen.length === prompts + 2 && ref(later)?.error === 'approval_required' && ref(later)?.approval_url === ref(r)?.approval_url && count() === before, JSON.stringify(ref(later) ?? later).slice(0, 200));
+    }
   }
   mode = 'accept-only';
 } finally {

@@ -19,6 +19,9 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,ht
   const isCovered=f=>!!f.core.settings().preconditions;
   const update=(f,id,owner,tag)=>f.req({objectType:'contact',action:'update',records:[{id,properties:{owner}}],...(tag&&isCovered(f)?{change_tag:tag}:{})});
   const denied={ok:false,approval:{error:'permission_denied'}};
+  // S67 requires an already computed request key even on record-scoped step 1's
+  // refusal. S60(c) permits values taken from the request to differ.
+  const scopedDenied=(f,r)=>({ok:false,approval:{error:'permission_denied',...(isCovered(f)?{request_key:f.core.requestKey({v:2,audience:f.core.settings().audience,account:r.account,principal:r.principal,operation:r.operation,arguments:r.args})}:{})}});
   // A decision or a grant made on the page's own interface, for the record it displayed.
   const decide=(f,token,yes=true,person=who(),session='session-i')=>{
     const d=f.pending.page(token,person,session);
@@ -160,7 +163,7 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,ht
         f.sor.recordWriteScope(A,P);f.sor.fieldPermission(A,P,DEL,'/notes',false,'read');
         f.sor.recordPermission(A,P,'rec-EXAMPLE-42',true,false); // outside the write scope
         const outside=call(f,del('rec-EXAMPLE-42')),absent=call(f,del('rec-EXAMPLE-176-absent'));
-        assert.deepEqual(outside,denied,mode);assert.deepEqual(absent,outside,mode+': a missing record gets the same step 1 refusal');
+        assert.deepEqual(outside,scopedDenied(f,del('rec-EXAMPLE-42')),mode);assert.deepEqual(absent,scopedDenied(f,del('rec-EXAMPLE-176-absent')),mode+': a missing record gets the same step 1 refusal apart from request-derived values (S60(c), S67)');
       }
       // `properties: {}` with every field read denied: not a reader, so no change and no hash.
       const g=cov();
@@ -175,7 +178,7 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,ht
       h.sor.recordPermission(A,P,'rec-EXAMPLE-42',true,false);
       const copy=target=>h.req({objectType:'contact',source:'rec-EXAMPLE-176-src',target},{operation:COPY});
       const present=call(h,copy('rec-EXAMPLE-42')),missing=call(h,copy('rec-EXAMPLE-176-absent'));
-      assert.deepEqual(present,denied);assert.deepEqual(missing,present,'an unreadable source does not make the principal a reader of a missing target');
+      assert.deepEqual(present,scopedDenied(h,copy('rec-EXAMPLE-42')));assert.deepEqual(missing,scopedDenied(h,copy('rec-EXAMPLE-176-absent')),'an unreadable source does not make the principal a reader of a missing target');
     },
     // 177. S67 ("The audit record carries it."): every audit entry of a
     // covered request carries the request key. Off: audit-omits-request-key.
@@ -186,7 +189,8 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,ht
       const r2=update(f,'rec-EXAMPLE-42','rk-177-denied','b'),second=call(f,r2);keys.push(second.approval.request_key);
       decide(f,tokenOf(second),false);assert.equal(call(f,r2).approval.error,'approval_denied');
       const r3=update(f,'rec-EXAMPLE-42','rk-177-cancelled','c'),third=call(f,r3);keys.push(third.approval.request_key);
-      assert.equal(call(f,{...r3,inputResponses:{approve:{action:'cancel'}}}).approval.error,'approval_cancelled');
+      assert.equal(call(f,{...r3,inputResponses:{approve:{action:'cancel'}}}).approval.error,'approval_required');
+      assert.equal(call(f,{...r3,inputResponses:{approve:{action:'decline'}}}).approval.error,'approval_cancelled');
       const r4=update(f,'rec-EXAMPLE-42','rk-177-granted','d'),fourth=call(f,r4);keys.push(fourth.approval.request_key);
       makeGrant(f,tokenOf(fourth));
       assert.equal(new Set(keys).size,4);
@@ -332,19 +336,19 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,ht
         g.sor.seed(A,'rec-EXAMPLE-184-other',{owner:'y'});g.sor.merge(A,'rec-EXAMPLE-184u','rec-EXAMPLE-184-other');
         assert.equal(call(g,up).result?.recorded_outcome?.outcome,'success',mode+': after the merge');
         // A request that was never consumed still gets the step 1 refusal.
-        assert.deepEqual(call(g,update(g,'rec-EXAMPLE-184u','never-approved-184','n184')),denied,mode);
+        const unconsumed=update(g,'rec-EXAMPLE-184u','never-approved-184','n184');
+        assert.deepEqual(call(g,unconsumed),scopedDenied(g,unconsumed),mode);
       }
-      // S68(5): "After a denial or a cancellation, an identical request is answered
-      // `approval_denied` or `approval_cancelled` until the context expires, whether or not
-      // record state changed." Off: context-answers-after-state-read.
+      // S60(c) and the explicit exception in S68(2): an unconsumed request
+      // still completes record-scoped step 1 before any denied-context answer.
       const h=cov();nonReader(h);h.sor.recordWriteScope(A,P);
       h.sor.seed(A,'rec-EXAMPLE-184d',{owner:'o'});h.sor.recordPermission(A,P,'rec-EXAMPLE-184d',false,true);
       const dr=update(h,'rec-EXAMPLE-184d','denied-184','d184');decide(h,ask(h,dr),false);
       const before=call(h,dr);assert.equal(before.approval.error,'approval_denied');
       h.sor.db.prepare('DELETE FROM records WHERE account=? AND id=?').run(A,'rec-EXAMPLE-184d');
       const after=call(h,dr);
-      assert.equal(after.approval.error,'approval_denied','a denial stays the answer after the record is gone');
-      assert.deepEqual(Object.keys(after.approval).sort(),Object.keys(before.approval).sort());
+      assert.equal(after.approval.error,'permission_denied','a missing record fails record-scoped step 1 before the denied context');
+      assert.deepEqual(after,scopedDenied(h,dr),'step 1 keeps the request-derived key (S67) and carries no context-derived members');
     },
     // 185. S27, S34, S35, S70: grant matching comes before the pending cap.
     // Off: cap-before-grant-match.

@@ -13,10 +13,11 @@ node test/e2e-http.mjs
 node test/e2e-origin.mjs
 node test/e2e-nondisclosure.mjs
 ```
-RESULTS.md covers 219 cases: 1 to 146 are numbered as in `../CONFORMANCE.md`, 147 to
+The runner covers 286 cases: 1 to 146 are numbered as in `../CONFORMANCE.md`, 147 to
 189 are the sandbox's own (171 to 189 are the milestone 1 items), 190 to 199 are the
 CONFORMANCE.md settings and S90 tests, 200 to 208 are the sandbox's milestone 2 tests, and
-209 to 219 are the release-fix tests. The author maintains additional internal test suites.
+209 to 219 are the release-fix tests, and 220 to 286 are the Draft 0.3 conformance tests.
+RESULTS.md is a saved earlier run. The author maintains additional internal test suites.
 Tests 6/39/62 retain deployment/browser limits. The runner refuses a run whose environment sets a start
 setting (VA_PRECONDITIONS and the others it would leak into the servers it starts); run with
 VA_REPORT=0 to skip writing RESULTS.md. E2E uses real loopback TCP, no public service.
@@ -44,7 +45,7 @@ as before. `preconditions` cannot be changed on a live database through the admi
 surface, only with a new database. An operation that uses preconditions is a covered operation
 (profile-server-issued S67). The sandbox implements covered operations behind this
 setting (approval contexts and request keys, S67 to S70); they are experimental in
-Draft 0.2 (core Section 12) and off in every mode unless set. With preconditions on, the
+Draft 0.3 (core Section 12) and off in every mode unless set. With preconditions on, the
 server holds a 256-bit HMAC key for `state_hash` and `manifest_hash` (S61); it generates one
 when the database has none, and a configured key shorter than 256 bits is refused at start.
 Every permission decision is made by `authorize` and every record read resolved by
@@ -123,11 +124,25 @@ S80; covered operations are implemented behind VA_PRECONDITIONS=1 and remain exp
   answered as in progress with nothing sent. A bare approval_used is given only where the
   server no longer holds the outcome. core.learnOutcome(change_hash, {outcome, changed})
   is the test hook for a system of record that later reports the outcome of a lost write.
+  Later record state never decides an unknown outcome (S80, test 229). Unknown-outcome
+  approval records in both modes are kept for at least the applied retention floor
+  (the longer of pending lifetime, maximum approval lifetime plus skew, and
+  `retention_floor_seconds`), measured from consumption. This is the sandbox's assumed
+  write-completion period where the system of record gives no bound (S69(3), S80, test 230).
+  A new request differing only in `change_tag` shows the earlier unknown outcome on its
+  approval page while that record is retained.
 - Supersession (S35, S50). Recording a decision or a grant is one atomic step that
   applies only if the record is still pending. When an approval is consumed, every other
   pending or approved record for the same change hash is closed as superseded in the
   same transaction; its page says the change already ran under another approval and a
-  decision posted to it records nothing.
+  decision posted to it records nothing. On a failed consumption re-check the sandbox
+  repeats the handling of a request once and then refuses `approval_unavailable`, unless the
+  change was consumed meanwhile, which is answered with its recorded outcome (S13). This
+  server applies these settings to a request in flight: the maximum lifetime and the skew,
+  the configuration of S85, the issuer's registration, scope and keys, the account's and
+  the operation's approver types, the approval's own expiry, a covered context's pending
+  lifetime and the grant ceilings. It completes a request under the settings version it was
+  verified with for the audience of a server-issued approval or grant, the state key and the selection limit (S13); a signed receipt's audience is checked again at consumption.
 - The approval page (S64, S71, S78). Every approval page says the approval is for the
   change as requested and not for the state of the record when the write runs, and marks
   current values as current values that may change. To a person permitted to read, the
@@ -165,6 +180,25 @@ manage_records selectors: explicit objectType and action (update/create); IDs ar
 record identifiers. update_by_query selectors: objectType and exact filter; the tool
 fixes update. create_record selectors: objectType and create fixed by its tool name.
 Unknown kind/arguments, omitted action, deletion, or arrays in written values offer no grant.
+The optional `change_tag` distinguishing argument is accepted in default and covered modes
+(S69(4), tests 122 and 228). It is hashed, but omitted from the system-of-record call,
+grant terms and grant matching. A new value or its absence identifies a new change;
+the same value replays the consumed outcome. Approval pages report earlier requests from
+the same principal in the same account differing only in this argument that were denied,
+cancelled by a client decline or consumed, while the server holds those records.
+
+A request carrying `cancel` completes step 1, including record-scoped write checks,
+then answers from approval records without further reads of record state or replacing
+a covered record. An open covered context gives its `approval_required` refusal
+with no `change` and no `change_hash`, whether or not the principal may read.
+For an operation that is not covered, `approval_stands: true` means an approved,
+unexpired record exists whose configuration binding still holds; the message says this request did not run and that the same
+request sent again is checked against that approval (S30, S92, test 227).
+
+Values set in record data from the server's own clock at execution (S4):
+`manage_records`: none; `create_record`: none; `delete_records`: none;
+`update_by_query`: none; `copy_record_owner`: none; HTTP `PATCH /records`: none.
+Approval and audit times and identifiers are protocol metadata, not values written to records.
 Fields are JSON Pointer leaf paths under properties (or query set), without record
 positions: /owner, /profile/name; ~ and / in keys escape as ~0 and ~1. A parent
 never covers its children. Nested objects merge by leaf; normal arrays replace.
@@ -212,10 +246,9 @@ No refusal message and no elicitation message names a protocol member such as
 approval_url, grant_status, retry_after or change_hash (S59). approval_required reads
 "This change needs a person's approval. Open the approval page, review the change, and
 approve or deny it there. Nothing needs to be copied or pasted back. Then continue
-here." A refusal sent without an elicitation (the client did not declare URL mode,
-or it already answered this request's elicitation, or the HTTP mapping) appends
-"Approval page: <link>" to the message; an elicitation carries the link in its own
-member and the message never repeats it. Durations in messages are for people only, for
+here." Every approval_required refusal sent on MCP or HTTP appends
+"Approval page: <link>" to the message, including after an elicitation; an elicitation
+carries the link in its own member and the message never repeats it. Durations in messages are for people only, for
 example "for about 6 minutes (until 18:12 UTC)"; no message or elicitation text contains
 a raw second count, while the numeric retry_after member stays in the refusal object.
 Pages use people-readable names (S57): operations ("Update records", "Create
@@ -258,6 +291,22 @@ must terminate TLS, strip any client-sent copy of that marker, add its own, reje
 redirect public plaintext and forward only to loopback. The same check applies to the
 agent's MCP endpoint. HTTP origins serve
 local harnesses only. No external tunnel or browser embedding was tested here.
+
+## Ledger check
+
+`test/ledger-check.mjs` runs after every test, on every fixture the test created, before
+the fixture is removed. It treats the hash-chained audit record as the journal and the
+mutable rows (`used`, `outcomes`, `grants`, `server_grants`, `pending`, `contexts`) with
+the system of record's `history` as the balances, and checks that they agree: every write
+was paid for by one consumption, no approval is consumed twice, every consumption was
+issued by an earlier person decision or a live grant, grant counters equal what their
+consumptions charged, row states have their decisions in the journal, contexts keep their
+structure, the S27/S70 cap held when each record or context was created, elicitation
+counts stay within S91's bound, locks last at most one hour, and the chain verifies. It
+knows nothing about what a test intends. A violation turns the test into a FAIL, after
+the test's own message. Tests that corrupt state on purpose are exempt from one family
+each, in the `EXEMPTIONS` table at the top of the file, with the reason. Run with
+`VA_LEDGER=0` to switch it off.
 
 ## Settings
 The settings registry (`src/settings.mjs`) is the one place that says which values a

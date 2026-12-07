@@ -1,6 +1,6 @@
 # Enforced Approval: Notes
 
-Draft 0.2, 2026-11-26. Author: Sharoze Iftikhar. Informative. Nothing in this
+Draft 0.3, 2026-12-07. Author: Sharoze Iftikhar. Informative. Nothing in this
 document is a requirement.
 
 ## 1. Migrating from an AI-set confirmation argument
@@ -58,7 +58,7 @@ tested yet, so these are observations, not general facts.
   neither.
 - It completed the URL mode round trip. Headless, it answered `cancel` without showing the URL. A hook
   could answer `accept` with no person visiting the URL. This is why S21 does not treat `accept` as
-  approval.
+  approval, and why Draft 0.3 no longer treats a client `cancel` as a decision (S30).
 
 **Client B: a hosted chat web application** with a custom connector, against a sandbox server. Its tool
 calls arrived from the same family's agent runtime, on revision 2026-07-28.
@@ -66,7 +66,9 @@ calls arrived from the same family's agent runtime, on revision 2026-07-28.
 - Its tool calls declared URL mode elicitation. Its setup connections did not. This is why capabilities
   are read per request.
 - It showed the approval link in a card with decline, continue and open buttons, and waited for the
-  person. Choosing continue without opening the link sent `accept`. The server refused.
+  person. Choosing continue without opening the link sent `accept`. The server refused. A Draft 0.3
+  server answers such a request with the elicitation again, up to a bound it documents, and then
+  with the refusal (S91).
 - It sent `decline` when the person declined after approving on the page. This is why S30 forbids
   executing such a request.
 - The model set the confirmation argument to its confirmed value on every write, including one the
@@ -81,6 +83,11 @@ calls arrived from the same family's agent runtime, on revision 2026-07-28.
 
 These observations are the reason for the `approval_receipt` argument and for repeating the refusal in
 a text block.
+
+**Draft 0.3.** The client-facing changes of Draft 0.3 (bounded URL elicitation, the approval link in
+every `approval_required` message, `client_action` and `approval_stands`, and a client `cancel` that is
+no longer a decision) were exercised on one MCP client during development, on an earlier state of the
+draft. They were not run again on the final text.
 
 ## 5. Test vectors
 
@@ -100,3 +107,36 @@ tampered receipts, with the issuer's public key. Each vector records the argumen
 approval fields removed. The file has 14 change-hash vectors, generated and checked by the sandbox. For Draft 0.1 a second
 implementation, written from the specification text alone by a separate automated coding agent that was not shown the
 expected hashes, agreed on all 13 vectors of that draft. That check has not been repeated for Draft 0.2.
+
+## 6. Notes for the next draft
+
+These are known open points in Draft 0.3. They are informative and change no requirement.
+
+- The context page still offers a decision form where no server-issued approver type is allowed.
+- Where S66 refuses a query for an account with no server-issued approver type, its wording needs
+  aligning with S72.
+- The consumption record carries the configuration identifier in force when it is written. That
+  identifier can be newer than the settings version the request was verified under (S13, S87).
+- The lifetime-tightening rule of S30 is tested only for operations that are not covered.
+- One comparison of the settings version would let a server apply every setting change to requests in
+  flight uniformly.
+- The approval page lets a person approve where only `grant` is an allowed type, and make a grant
+  where only `person` is. Such an approval is closed on the next request and such a grant is not
+  matched, so nothing runs under either, but the page should not offer the form.
+- Where a grant runs a change that a person's approval of a since-disallowed type also covered, the
+  old record's page says the approval was not used, not that the change ran under another approval
+  (S35).
+- For an approval of a disallowed type, a link that is past both its pending lifetime and the
+  approval's own expiry shows the setting-changed page, not the page for an unknown or expired link
+  (S58).
+- At the cap, a request that is refused does not close an approval of an operation that is not
+  covered that S85 voids, so reversing the configuration change makes that approval usable again
+  within its lifetime (S84).
+- Where S66 refuses, the approval page shows the general error text and not a page for that case (S58).
+- S13 names S66, S85 and Section 6 as requirements that a request in flight completes under; the
+  same holds for a change to the selection limit (S29) and to the state key (S61).
+- The reference server reads its settings more than once while it verifies one request. It does not
+  hold one version for the whole verification.
+- Test 283 does not cover an empty list of approver types, a per-operation list, a query, or a
+  consumed or locked context. Test 286 does not tell apart a server that skips approved records when
+  the pending lifetime is tightened. Test 280 makes its S66 assertions depend on the answer it gets.

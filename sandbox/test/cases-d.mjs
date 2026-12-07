@@ -110,7 +110,7 @@ export function cases({helpers:{setup,req,ask,browser,grant},call,A,sdk}) {
         const result=await client.callTool({name:'manage_records',arguments:structuredClone(beyond.args)});
         assert(elicited.length>0,'a URL mode elicitation was sent');
         assert.match(elicited[0].message,/used up/i,JSON.stringify(elicited[0]));
-        assert.equal(elicited[0].message,JSON.parse(result.content[0].text).message,'the elicitation text is the refusal message');
+        assert.equal(elicited[0].message,JSON.parse(result.content[0].text).message.replace(' Approval page: '+elicited[0].url,''),'the elicitation text is the refusal message without its link sentence');
       });
     },
   ];

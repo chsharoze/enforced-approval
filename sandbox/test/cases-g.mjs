@@ -339,7 +339,27 @@ export function cases({helpers:{setup,req,ask,browser,grant,concurrent},fixture,
       assert(f.sor.reads()>reads,'an affirmatively readable domain reaches the query');
     },
     // 113. Limit does not depend on the change (S70, S27). Covered operation.
-    function limitIndependent() {
+    async function limitIndependent() {
+      // S27/S70: ending a lock never releases a live context's cap place.
+      for(const covered of [true,false]) for(const decision of ['decline','deny']) {
+        const h=setup({preconditions:covered,pendingLifetime:86400,approverNotification:true,pendingCap:2});
+        const requests=[req(h,'hourly-a-113'),req(h,'hourly-b-113')],tokens=[];
+        for(let hour=0;hour<4;hour++) {
+          for(const [i,r] of requests.entries()) {
+            const out=call(h,r).approval;
+            assert.equal(out.error,covered||hour===0?'approval_required':'approval_limit_reached','hourly cap: '+covered+'/'+decision+'/'+hour);
+            if(out.error!=='approval_required')continue;
+            const token=out.approval_url.split('/').at(-1);
+            if(covered&&hour>0)assert.equal(token,tokens[i],'lock end reopens the SAME context');
+            tokens[i]=token;
+            if(decision==='decline')call(h,{...r,inputResponses:{approve:{action:'decline'}}});
+            else {const b=browser(h);await b.login();await b.show(token);assert.equal((await b.decide(token,'deny')).status,200);}
+          }
+          assert.equal(call(h,req(h,'another-hour-'+hour)).approval.error,'approval_limit_reached','ended locks still count toward the cap');
+          if(covered)assert.equal(h.core.db.prepare('SELECT count(*) n FROM contexts').get().n,2,'four hours reuse only two contexts');
+          h.time(h.now()+3601);
+        }
+      }
       const f=cov({pendingCap:1});nonReader(f);
       const base=req(f,'cap-113'),tagged=tag=>({...base,args:{...base.args,change_tag:tag}}),a=tagged('a'),b=tagged('b');
       const first=call(f,a);assert.equal(first.approval.error,'approval_required');
@@ -389,7 +409,7 @@ export function cases({helpers:{setup,req,ask,browser,grant,concurrent},fixture,
     },
     // 115. Cancellation is stable (S68(5), S70). Covered operation.
     async function cancellationStable() {
-      for(const action of ['decline','cancel']) {
+      for(const action of ['decline']) {
         const f=cov();nonReader(f);const r=req(f,'cancellation-115-'+action),token=ask(f,r),ctx=f.pending.contextOf(token),key=ctx.request_key;
         const first=call(f,{...r,inputResponses:{approve:{action}}});assert.equal(first.approval.error,'approval_cancelled');assert.equal(first.approval.retry_after,ctx.expires-f.now());assert(!first.approval.approval_url);
         f.time(f.now()+17);f.sor.seed(A,'rec-EXAMPLE-42',{lifecycle_stage:'changed-115',owner:'holder-115'});
@@ -788,12 +808,14 @@ export function cases({helpers:{setup,req,ask,browser,grant,concurrent},fixture,
       assert(h.sor.reads()>displayReads,'a repeat after display reads record state');assert.deepEqual(repeated,hfirst,'S68(2) keeps the non-reader answer identical during supersession');
       assert.equal(h.core.db.prepare('SELECT status FROM pending WHERE id=?').get(old.id).status,'superseded','S68(3) supersession was not missed');
       assert.equal(h.core.db.prepare("SELECT count(*) n FROM pending WHERE context=? AND status='pending'").get(token).n,1);assert.equal(h.count(),0);
-      const k=cov();nonReader(k);const kr=req(k,'read-cancel-133'),kfirst=call(k,kr),ktoken=kfirst.approval.approval_url.split('/').at(-1);
-      k.sor.seed(A,'rec-EXAMPLE-42',{lifecycle_stage:'changed-cancel-133',owner:'holder-cancel-133'});
-      const cancelled=call(k,{...kr,inputResponses:{approve:{action:'cancel'}}});assert.equal(cancelled.approval.error,'approval_cancelled','S30 handles the cancel response');
-      assert.notDeepEqual(cancelled,kfirst);assert.equal(k.count(),0);assert.equal(used(k),0);
+      const k=cov();nonReader(k);const kr=req(k,'read-decline-133'),kfirst=call(k,kr),ktoken=kfirst.approval.approval_url.split('/').at(-1);
+      k.sor.seed(A,'rec-EXAMPLE-42',{lifecycle_stage:'changed-decline-133',owner:'holder-decline-133'});
+      const cancelled=call(k,{...kr,inputResponses:{approve:{action:'decline'}}});assert.equal(cancelled.approval.error,'approval_cancelled','S30 handles decline before the stored refusal');
+      assert.notDeepEqual(cancelled,kfirst,'decline does not return the stored refusal');assert.equal(k.count(),0);assert.equal(used(k),0);
+      assert.equal(cancelled.approval.client_action,'decline');
       assert.equal(k.core.db.prepare('SELECT status FROM contexts WHERE token=?').get(ktoken).status,'cancelled');
-      assert.equal(pending(k),0,'cancellation creates no replacement open record');
+      assert.equal(pending(k),0,'decline cancels the original pending record');
+      assert.equal(k.core.db.prepare('SELECT status FROM pending WHERE context=?').get(ktoken).status,'cancelled');
     },
     // 134. Approval of a change, not of a state (S71, S53).
     async function approvalOfChangeNotState() {

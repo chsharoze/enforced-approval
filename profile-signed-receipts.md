@@ -3,7 +3,7 @@
 **EXPERIMENTAL.** No client tested as of 2026-11-19 can carry a receipt on a tool call, so this profile
 has been exercised in-process only.
 
-Part of Draft 0.2, 2026-11-26. Author: Sharoze Iftikhar. Normative for a server that claims it. It extends the core document (`core.md`),
+Part of Draft 0.3, 2026-12-07. Author: Sharoze Iftikhar. Normative for a server that claims it. It extends the core document (`core.md`),
 whose terms, change hash, verification steps, refusals and requirements apply here unchanged.
 
 ## 1. What this profile is
@@ -29,7 +29,7 @@ the issuer's public key, but it proves only what the issuer says.
 **Refusal members.** For `approval_required`, the refusal also has `issuers`: the identifiers of the
 issuers registered for this operation. (The `current` and `records` refusal members are withdrawn in Draft 0.2; see S66.)
 
-- S66. A covered operation (S67) cannot be approved through an organization's issuer. For such an operation the server MUST NOT list `issuers`, whatever the principal may read, and MUST refuse a receipt presented for it with `approver_not_authorized`. Where the server does not offer the server-issued profile for a covered operation, or the account allows no approver type for it in that profile, the server MUST refuse every request for it with `approver_not_authorized`, without reading record state and with no `change_hash`. For a covered query the two clauses meet as follows. Where the server offers no server-issued profile for the operation, this clause applies to every request and takes precedence over S72: the answer is `approver_not_authorized` for a principal that holds the operation's write permission, before any S72 read-domain check, and does not vary with the principal's read domain or with record state. Where the server does offer the profile, this clause does not apply, and S72's `permission_denied` at step 1 of Section 6 is the only step 1 refusal for the query. The refusal members `current` and `records`, the last sentence of I1 and the clause of conformance test 40 on `current` and `records` are withdrawn.
+- S66. A covered operation (S67) cannot be approved through an organization's issuer. For such an operation the server MUST NOT list `issuers`, whatever the principal may read, and MUST refuse a receipt presented for it with `approver_not_authorized`, whatever the number of receipts presented (this refusal comes before S5's), without reading record state and with no `change_hash`. Both refusals of this requirement come after the part of step 1 of the core's Section 6 that reads no record state and after the input check of step 2, and before any change hash is computed and before the record-scoped part of step 1 (S60(c), S78): a request for an operation the credential may not use is refused `permission_denied`, and one whose input fails that check is refused `invalid_input`, before either. The read-domain check of S72 is placed as stated below. Where the server does not offer the server-issued profile for a covered operation, or the account allows for it no approver type that the server-issued profile can give (that profile gives `person` and `grant`), the server MUST refuse every request for it with `approver_not_authorized`, without reading record state and with no `change_hash`. For a covered query the two clauses meet as follows. Where the server offers no server-issued profile for the operation, this clause applies to every request and takes precedence over S72: the answer is `approver_not_authorized` for a principal that holds the operation's write permission, before any S72 read-domain check, and does not vary with the principal's read domain or with record state. Where the server does offer the profile, this clause does not apply, and S72's `permission_denied` at step 1 of Section 6 is the only step 1 refusal for the query. The refusal members `current` and `records`, the last sentence of I1 and the clause of conformance test 40 on `current` and `records` are withdrawn.
 
 ## 3. Carrying a receipt
 
@@ -43,7 +43,7 @@ issuers registered for this operation. (The `current` and `records` refusal memb
 - HTTP: the client sends the header `Approval-Receipt` with the receipt as its value.
 - S5. A request with more than one receipt (a repeated or list-valued header, more than one receipt
   key in `_meta`, or a receipt in both `_meta` and the argument) MUST be refused with
-  `approval_invalid`.
+  `approval_invalid`, except that for a covered operation S66 applies instead.
 
 ## 4. Default encoding
 

@@ -1,24 +1,33 @@
 import crypto from 'node:crypto';
 import { ServerGrants } from './server-grants.mjs';
 import { hash, jcsTotal } from './json.mjs';
-import { actionFor, mutated } from './core.mjs';
+import { actionFor, mutated, acceptsChangeTag } from './core.mjs';
 import { copySource, requestArguments } from './fields.mjs';
 import { authorize, resolveIdentifier } from './authorize.mjs';
+import { approvedWindowEnd, lockIsRunning, responseDecision } from './connection-response.mjs';
+export const ELICITATION_BOUND = 3;
 export class ServerIssued {
   constructor(core, baseURL='http://127.0.0.1:8787') {
     this.core=core; this.db=core.db; this.baseURL=baseURL;
     this.db.exec('CREATE TABLE IF NOT EXISTS displays(id TEXT PRIMARY KEY, at INTEGER)');
-    this.db.exec(`CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY, hash TEXT UNIQUE, principal TEXT, expires INTEGER, status TEXT, json TEXT, claims TEXT);`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY, hash TEXT UNIQUE, principal TEXT, expires INTEGER, status TEXT, json TEXT, claims TEXT, elicitations INTEGER DEFAULT 0, client_action TEXT);`);
     // S67: the approval records of one request key are grouped into an approval context.
     // A context has an unguessable token, a creation time and an expiry, all fixed when
     // its first record is created, and holds at most one open (pending) record. The
     // partial indexes make the one-context and one-open-record rules atomic.
-    this.db.exec(`CREATE TABLE IF NOT EXISTS contexts(token TEXT PRIMARY KEY, request_key TEXT, principal TEXT, created INTEGER, expires INTEGER, status TEXT)`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS contexts(token TEXT PRIMARY KEY, request_key TEXT, principal TEXT, created INTEGER, expires INTEGER, status TEXT, elicitations INTEGER DEFAULT 0, client_action TEXT)`);
     const ctxCols=this.db.prepare('PRAGMA table_info(contexts)').all().map(r=>r.name);
     // S30/S31 with S68(5), S70 (item 12): the moment a denial or a cancellation on a
     // context stops locking the change: one hour after the decision, or the context's own
     // expiry where that is sooner. A row from before this column keeps its own expiry.
     if (!ctxCols.includes('locked_until')) this.db.prepare('ALTER TABLE contexts ADD COLUMN locked_until INTEGER').run();
+    if (!ctxCols.includes('elicitations')) this.db.prepare('ALTER TABLE contexts ADD COLUMN elicitations INTEGER DEFAULT 0').run();
+    if (!ctxCols.includes('client_action')) {
+      this.db.prepare('ALTER TABLE contexts ADD COLUMN client_action TEXT').run();
+      // Draft 0.2 did not distinguish decline from cancel. End unknown locks,
+      // retaining the context and its expiry for S27/S70 rather than inventing an act.
+      if (!mutated('legacy-cancel-reports-decline')) this.db.prepare("UPDATE contexts SET locked_until=min(expires,?) WHERE status='cancelled' AND client_action IS NULL").run(this.core.now());
+    }
     this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS contexts_live ON contexts(request_key) WHERE status IN ('open','denied','cancelled')`);
     const cols=this.db.prepare('PRAGMA table_info(pending)').all().map(r=>r.name);
     if (!cols.includes('context')) this.db.prepare('ALTER TABLE pending ADD COLUMN context TEXT').run();
@@ -26,6 +35,13 @@ export class ServerIssued {
     // independent of the pending lifetime setting. `locked_until` is fixed when the record
     // is denied or cancelled; a row from before this column keeps its own expiry.
     if (!cols.includes('locked_until')) this.db.prepare('ALTER TABLE pending ADD COLUMN locked_until INTEGER').run();
+    if (!cols.includes('elicitations')) this.db.prepare('ALTER TABLE pending ADD COLUMN elicitations INTEGER DEFAULT 0').run();
+    if (!cols.includes('client_action')) {
+      this.db.prepare('ALTER TABLE pending ADD COLUMN client_action TEXT').run();
+      if (!mutated('legacy-cancel-reports-decline')) this.db.prepare("UPDATE pending SET locked_until=min(expires,?) WHERE status='cancelled' AND client_action IS NULL").run(this.core.now());
+    }
+    // Off: reask-count-on-restart discards persisted counts when an instance starts.
+    if(mutated('reask-count-on-restart'))this.db.exec('UPDATE pending SET elicitations=0; UPDATE contexts SET elicitations=0');
     this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS pending_one_open ON pending(context) WHERE status='pending'`);
     this.db.exec('CREATE TABLE IF NOT EXISTS page_displays(record TEXT, session TEXT,person TEXT,at INTEGER,PRIMARY KEY(record,session))');
     this.db.exec('CREATE TABLE IF NOT EXISTS page_offers(record TEXT,session TEXT,shapes TEXT,PRIMARY KEY(record,session))');
@@ -47,7 +63,7 @@ export class ServerIssued {
   touch(id) { this.db.prepare('UPDATE read_epoch SET n=n+1 WHERE id=1').run(); const n=this.epoch(); if(id)this.db.prepare('UPDATE pending SET touched=? WHERE id=?').run(n,id); return n; }
   // S67: "No pending or approved record outlives its context". There is no timer in the
   // sandbox, so every entry into the profile (a request, a page, a decision, a lookup of a
-  // record) first closes what is due: each context past its expiry leaves the live index,
+  // record), except a cancel (S30), first closes what is due: each context past its expiry leaves the live index,
   // and its pending and approved records are closed as expired and kept, giving up their
   // change hash as a superseded record does. No caller can observe an open record of an
   // expired context through this class.
@@ -59,6 +75,39 @@ export class ServerIssued {
   }
   get(id) { if(!mutated('context-expiry-lazy'))this.expireDue(); const r=this.db.prepare('SELECT * FROM pending WHERE id=?').get(id); return r && {...r,display:JSON.parse(r.json)}; }
   contextOf(token) { return this.db.prepare('SELECT * FROM contexts WHERE token=?').get(token); }
+  // S91: the server's durable count, per pending record by change hash or per covered
+  // context, decides whether another URL elicitation is returned. It is incremented only
+  // by an actual return, never by display or expiry. Off: reask-unbounded,
+  // reask-bound-answered-only, reask-count-per-record, reask-count-from-request-state,
+  // reask-depends-on-display, reask-extends-expiry, reask-on-approved.
+  reask(approval,answered,requestState) {
+    const token=approval.approval_url?.split('/').at(-1);
+    const outside=mutated('reask-count-outside-transaction')?this.contextOf(token):undefined;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const ctx=mutated('reask-count-outside-transaction')?outside:this.contextOf(token);
+      let record=this.db.prepare(`SELECT * FROM pending WHERE ${ctx?'context':'id'}=? AND status='pending'`).get(token);
+      if(!record&&mutated('reask-on-approved'))record=this.db.prepare(`SELECT * FROM pending WHERE ${ctx?'context':'id'}=? AND status='approved'`).get(token);
+      const perRecord=!ctx||mutated('reask-count-per-record'),owner=perRecord?record:ctx;
+      let count=owner?.elicitations??0;
+      // Off: reask-count-per-connection shares the budget between different changes.
+      if(mutated('reask-count-per-connection'))count=this.connectionElicitations??0;
+      if(mutated('reask-count-from-request-state')&&requestState!==undefined)count=Number.isSafeInteger(requestState)?requestState:0;
+      const displayed=record&&this.db.prepare('SELECT 1 FROM page_displays WHERE record=?').get(record.id);
+      const bounded=!mutated('reask-unbounded')&&!(mutated('reask-bound-answered-only')&&!answered);
+      const live=mutated('reask-on-expired')||(record?.expires>this.core.now()&&!this.lockRunning(ctx??record)&&(!ctx||(ctx.status==='open'&&ctx.expires>this.core.now())));
+      const send=live&&!!record&&(record.status==='pending'||mutated('reask-on-approved'))&&!(mutated('reask-depends-on-display')&&displayed)&&(!bounded||count<ELICITATION_BOUND);
+      if(send) {
+        if(mutated('reask-count-per-connection'))this.connectionElicitations=count+1;
+        this.db.prepare(`UPDATE ${perRecord?'pending':'contexts'} SET elicitations=? WHERE ${perRecord?'id':'token'}=?`).run(count+1,perRecord?record.id:ctx.token);
+        if(mutated('reask-extends-expiry')) {
+          this.db.prepare('UPDATE pending SET expires=expires+1 WHERE id=?').run(record.id);
+          if(ctx)this.db.prepare('UPDATE contexts SET expires=expires+1 WHERE token=?').run(ctx.token);
+        }
+      }
+      this.db.exec('COMMIT');return send;
+    } catch(e) { this.db.exec('ROLLBACK');throw e; }
+  }
   // S53/S58/S70: whether this signed-in person may see the request a token stands for.
   // The answer comes from the stored request and the permission model alone, never from
   // current record values or the record's existence (S53). An unknown token
@@ -84,80 +133,142 @@ export class ServerIssued {
   // one live context (open, denied or cancelled; the partial unique index allows one)
   // is returned, or else a consumed one, which blocks a new context for the key while
   // its record is kept (S69(1)). Called inside the caller's atomic step.
-  contextFor(request_key) {
-    if (mutated('context-lookup-oldest')) { const ctx=this.db.prepare('SELECT * FROM contexts WHERE request_key=?').get(request_key); this.expireContext(ctx); return ctx; }
-    this.db.prepare("UPDATE contexts SET status='expired' WHERE request_key=? AND expires<=? AND status IN ('open','denied','cancelled')").run(request_key,this.core.now());
+  contextFor(request_key, housekeeping=true) {
+    if (mutated('context-lookup-oldest')) { const ctx=this.db.prepare('SELECT * FROM contexts WHERE request_key=?').get(request_key); if(housekeeping)this.expireContext(ctx); return ctx; }
+    if(housekeeping)this.db.prepare("UPDATE contexts SET status='expired' WHERE request_key=? AND expires<=? AND status IN ('open','denied','cancelled')").run(request_key,this.core.now());
     // S67: "No pending or approved record outlives its context." The records of an
     // expired context are closed and kept, and every record of it gives up its change
     // hash (moved aside, as for a superseded record), so that the next context's first
     // record can carry the same hash when record state has not changed. Without this
     // the first request after an expiry collides on the unique hash and is answered
     // approval_unavailable.
-    this.db.prepare("UPDATE pending SET status=CASE WHEN status IN ('pending','approved') THEN 'expired' ELSE status END, hash=hash||'#'||id WHERE instr(hash,'#')=0 AND context IN (SELECT token FROM contexts WHERE request_key=? AND status='expired')").run(request_key);
+    if(housekeeping)this.db.prepare("UPDATE pending SET status=CASE WHEN status IN ('pending','approved') THEN 'expired' ELSE status END, hash=hash||'#'||id WHERE instr(hash,'#')=0 AND context IN (SELECT token FROM contexts WHERE request_key=? AND status='expired')").run(request_key);
     return this.db.prepare("SELECT * FROM contexts WHERE request_key=? AND status<>'expired' ORDER BY (status='consumed'), rowid DESC LIMIT 1").get(request_key);
   }
   // S67 (cold read, finding 8): "an approval is usable until the earlier of its own
   // expiry and the context's expiry". The test is the one step 7 of Section 6 applies. The
   // skew judged is the one in force now unless the approval records a smaller one, so a
   // later skew never revives a lapsed approval (S84, item 3).
-  lapsed(claims) { return this.core.now()>=claims.exp+this.core.expirySkew(claims); }
+  lapsed(claims) {
+    if(mutated('approval-stands-ignores-time-bounds'))return this.core.now()>=claims.exp+this.core.expirySkew(claims);
+    return !this.core.approvalTimeValid(claims);
+  }
   // S67: "When an approved record expires unused inside its context, a non-reader is
   // answered as before the approval and a reader as S63 provides, a new pending record
   // is created in the context on the next request, and the context still counts under
   // S70." The expired approval is closed and kept; its hash is moved aside so that the
   // next pending record can carry it. Called inside the caller's atomic step.
-  closeLapsed(token) {
+  closeLapsed(token,operation,settings) {
     if (mutated('covered-expired-approval-refused')) return;
     for (const row of this.db.prepare("SELECT id,claims FROM pending WHERE context=? AND status='approved'").all(token)) {
       let claims; try { claims=JSON.parse(row.claims); } catch { continue; }
-      if (claims && this.lapsed(claims)) this.db.prepare("UPDATE pending SET status='expired', hash=hash||'#'||id WHERE id=?").run(row.id);
+      // On the request path, a disallowed approval is retired as a settings change.
+      if (settings && this.lookupDisallowsApproval(claims,operation,settings)) continue;
+      if (claims && this.approvalBinds(claims) && this.lapsed(claims)) this.db.prepare("UPDATE pending SET status='expired', hash=hash||'#'||id WHERE id=?").run(row.id);
     }
   }
-  // S30/S68(5)/S70: the answers that come from the context, independent of record
-  // state, before any rebuild of it: a client veto, a denial and a cancellation.
+  // S92: only the response action supplies client_action. Off: client-action-missing
+  // omits it from refusals and audit details.
+  clientAction(action) { return mutated('client-action-missing')?{}:{client_action:mutated('legacy-cancel-reports-decline')?(action??'decline'):action}; }
+  // S30/S92: a standing approval is an unexpired approval record, not a claim
+  // that the requested write will still match record state on a later request.
+  approvalStands(row,operation) {
+    if (row?.status!=='approved') return false;
+    const claims=JSON.parse(row.claims);
+    // Off: report a live, bound approval as standing even when its type is disallowed.
+    if (!mutated('approval-stands-ignores-approver-type') &&
+        !this.core.approverTypeAllowed(this.core.settings(),operation,claims.approver?.type)) return false;
+    if (this.lapsed(claims)) return false;
+    if (!mutated('approval-stands-ignores-binding')&&!this.approvalBinds(claims))return false;
+    if (mutated('approval-stands-follows-display')&&this.db.prepare('SELECT 1 FROM page_displays WHERE record=?').get(row.id))return false;
+    return true;
+  }
+  // Off hooks let a dismissal take the forbidden execution/creation paths.
+  cancelPasses(row) {
+    return (mutated('cancel-executes-approved') && row?.status==='approved')
+      || (mutated('cancel-matches-grant') && this.db.prepare('SELECT 1 FROM server_grants WHERE revoked IS NULL LIMIT 1').get())
+      || (mutated('cancel-creates-record') && !row);
+  }
+  responsePrepared(context,row,request_key) {
+    if(!row)return undefined;
+    const display=JSON.parse(row.json);
+    return {...display,change_hash:row.hash.split('#')[0],covered:true,request_key,contextToken:context.token};
+  }
+  connectionResponse(req,{covered,context,record,request_key,change_hash,forcedLock,omitLockedAction=false,ignoreRunningLock=false,deferRunningLock=false}) {
+    const consumed=!mutated('consumption-cancel-misses-replay')&&this.core.consumedOutcome({covered,request_key,p:{change_hash}});
+    if(consumed)throw Object.assign(Error('recorded'),{recorded:consumed});
+    const responseAction=req.inputResponses?.approve?.action;
+    const action=mutated('client-action-from-arguments')?(req.args?.client_action??responseAction)
+      :mutated('client-action-from-meta')?(req.meta?.client_action??responseAction)
+      :mutated('client-action-from-content')?(req.inputResponses?.approve?.content?.text??responseAction):responseAction;
+    // S30: a decline can cancel an approval even when its type no longer matches.
+    // Off: treat a disallowed approval as absent for a decline.
+    if(mutated('decline-ignores-disallowed-approver-type') && action==='decline' && ['approved','expired'].includes(record?.status) &&
+        !this.core.approverTypeAllowed(this.core.settings(),req.operation,JSON.parse(record.claims??'{}')?.approver?.type)) record=undefined;
+    let owner=forcedLock??context??record;
+    const now=this.core.now();
+    if(responseAction==='cancel'&&!mutated('cancel-voids')&&this.cancelPasses(record))return;
+    if(!covered&&responseAction==='decline'&&record?.status==='approved'&&mutated('ignore-decline'))return;
+    if(!covered&&responseAction==='decline'&&record?.status==='denied'&&mutated('decline-erases-denial')) {
+      this.db.prepare('DELETE FROM pending WHERE id=?').run(record.id);record=undefined;
+    }
+    if(!covered&&responseAction==='decline'&&!record&&mutated('veto-creates-pending'))return;
+    if(!['decline','cancel'].includes(responseAction)&&owner?.status==='cancelled'&&mutated('cancel-not-sticky')&&!covered) {
+      this.db.prepare('DELETE FROM pending WHERE id=?').run(record.id);record=undefined;
+    }
+    owner=forcedLock??context??record;
+    const keepsLock=!(covered&&((owner?.status==='denied'&&mutated('covered-denial-not-sticky'))||(owner?.status==='cancelled'&&mutated('covered-cancellation-not-sticky'))));
+    const lockEnd=owner?this.lockoutEnd(owner):0,locked=!!forcedLock||(!ignoreRunningLock&&keepsLock&&this.lockRunning(owner));
+    if(locked&&deferRunningLock)return;
+    const followDisplay=covered&&mutated('covered-cancel-follows-display')&&record&&this.db.prepare('SELECT 1 FROM page_displays WHERE record=?').get(record.id);
+    const decision=responseDecision({action,covered,context,record,now,locked,retry:locked?Math.max(0,lockEnd-now):0,
+      standing:!covered&&action==='cancel'&&this.approvalStands(record,req.operation),
+      prepared:covered&&action==='cancel'?this.responsePrepared(context,record,request_key):undefined,
+      cancelVoids:responseAction==='cancel'&&mutated('cancel-voids'),replaceAction:mutated('client-action-replaced'),
+      showApproval:covered&&mutated('covered-cancel-shows-approval'),followDisplay,omitLockedAction});
+    if(!decision)return;
+    if(decision.effect?.replaceAction) {
+      if(context)this.db.prepare('UPDATE contexts SET client_action=? WHERE token=?').run(action,context.token);
+      else this.db.prepare('UPDATE pending SET client_action=? WHERE id=?').run(action,record.id);
+    }
+    let retry=decision.retry;
+    if(decision.effect?.cancelUntil!==undefined) {
+      const end=decision.effect.cancelUntil,until=Math.min(end,now+ServerIssued.LOCKOUT_SECONDS);
+      retry=until-now;
+      const storedAction=mutated('client-action-not-stored')?null:action;
+      const attribution=mutated('veto-recorded-as-person')?{approver_type:'person',approver_id:'test-person'}:{source:'connection'};
+      const hash=record.hash.split('#')[0];
+      this.db.prepare("UPDATE pending SET status='cancelled', hash=?, expires=?, locked_until=?, client_action=? WHERE id=?").run(hash,end,until,storedAction,record.id);
+      // Off: also mark the context's stale or superseded history as cancelled.
+      if(context&&responseAction==='decline'&&mutated('decline-cancels-replaced-records'))
+        this.db.prepare("UPDATE pending SET status='cancelled' WHERE context=? AND status IN ('stale','superseded')").run(context.token);
+      if(context)this.db.prepare("UPDATE contexts SET status='cancelled', locked_until=?, client_action=? WHERE token=?").run(until,storedAction,context.token);
+      this.core.audit('decision',{principal:req.principal,operation:req.operation},{change_hash:hash,...(covered?{request_key}:{}),issuer:'server',receipt_id:record.id,...attribution,...this.clientAction(action)},'cancelled');
+    }
+    const details={...(retry!==undefined?{retry_after:retry}:{}),...(decision.client!==undefined?this.clientAction(decision.client):{}),
+      ...(decision.code==='approval_cancelled'?{__approved:decision.stands}:{}),...(record?{__hash:record.hash.split('#')[0]}:{})};
+    throw Object.assign(Error(decision.code),{code:decision.code,details,...(decision.prepared?{prepared:decision.prepared}:{})});
+  }
+  // S30/S68(5)/S70: ordinary locked answers and response decisions share the covered
+  // and not-covered decision table above, before any further record-state read.
   coveredPrelude(req, request_key) {
     this.db.exec('BEGIN IMMEDIATE');
     try { this.preludeLocked(req, request_key); this.db.exec('COMMIT'); }
-    catch(e) { this.db.exec(['approval_denied','approval_cancelled'].includes(e.code)?'COMMIT':'ROLLBACK'); throw e; }
+    catch(e) { this.db.exec(['approval_required','approval_denied','approval_cancelled'].includes(e.code)?'COMMIT':'ROLLBACK'); throw e; }
   }
   preludeLocked(req, request_key) {
-    const now=this.core.now(), refuse=(code,details)=>{throw Object.assign(Error(code),{code,details});};
-    let ctx=this.contextFor(request_key);
-    if (ctx && (ctx.expires<=now || ctx.status==='consumed')) ctx=null;
-    // S30/S31 (item 12): a denial or a cancellation locks the change for at most one hour,
-    // whatever the pending lifetime is, for a covered operation too. `locked_until` is set
-    // when the context is denied or cancelled; once it has passed the lockout is over even
-    // though the context has not expired, so the change is answered afresh and a new
-    // approval can be requested (S68(5), S70). Off: covered-lockout-follows-expiry holds
-    // the context for its whole life.
-    const locked=ctx ? (mutated('covered-lockout-follows-expiry') ? ctx.expires : Math.min(ctx.expires, ctx.locked_until ?? ctx.expires)) : undefined;
-    if (ctx && locked<=now && ['denied','cancelled'].includes(ctx.status)) {
-      this.db.prepare("UPDATE contexts SET status='expired' WHERE token=?").run(ctx.token);
-      this.db.prepare("UPDATE pending SET status='expired', hash=hash||'#'||id WHERE context=? AND status IN ('denied','cancelled') AND instr(hash,'#')=0").run(ctx.token);
-      ctx=null;
+    const responseAction=req.inputResponses?.approve?.action;
+    let ctx=this.contextFor(request_key,responseAction==='decline'||mutated('cancel-housekeeping-writes'));
+    if(ctx&&(ctx.expires<=this.core.now()||ctx.status==='consumed'))ctx=null;
+    // Off: free a still-counting ended context, or reopen it before preparation.
+    if(ctx&&['denied','cancelled'].includes(ctx.status)&&!this.lockRunning(ctx)) {
+      if(mutated('covered-lock-end-frees-cap')||(responseAction==='cancel'&&mutated('cancel-closes-ended-lock'))) {
+        this.db.prepare("UPDATE contexts SET status='expired' WHERE token=?").run(ctx.token);ctx=null;
+      } else if(mutated('covered-prelude-reopens-ended-lock')) {this.reopenEnded(ctx);ctx=this.contextOf(ctx.token);}
     }
-    // S31/S68(5): a denied context stays denied; no connection response changes that.
-    if (ctx?.status==='denied' && !mutated('covered-denial-not-sticky')) refuse('approval_denied',{retry_after:Math.max(0,locked-now),request_key,__hash:this.db.prepare("SELECT hash FROM pending WHERE context=? AND status='denied' ORDER BY rowid DESC LIMIT 1").get(ctx.token)?.hash});
-    const act=req.inputResponses?.approve?.action;
-    if (act==='decline' || act==='cancel') {
-      // S30: the connection may veto, never approve; a veto creates no record. For a
-      // covered operation the context's open record and the context are cancelled.
-      if (ctx) {
-        const open=this.db.prepare("SELECT * FROM pending WHERE context=? AND status IN ('pending','approved')").get(ctx.token);
-        if (open) {
-          this.db.prepare("UPDATE pending SET status='cancelled' WHERE id=?").run(open.id);
-          this.core.audit('decision',{principal:req.principal,operation:req.operation},{change_hash:open.hash.split('#')[0],request_key,issuer:'server',receipt_id:open.id},'cancelled');
-        }
-        if (ctx.status==='open') this.db.prepare("UPDATE contexts SET status='cancelled', locked_until=? WHERE token=?").run(Math.min(ctx.expires,now+ServerIssued.LOCKOUT_SECONDS),ctx.token);
-      }
-      // With no context there is no stored record and no hash to record; ctx?.token must
-      // not be bound to the query (node:sqlite rejects an undefined bind).
-      const hashRow=ctx?this.db.prepare('SELECT hash FROM pending WHERE context=? ORDER BY rowid DESC LIMIT 1').get(ctx.token):undefined;
-      refuse('approval_cancelled',{retry_after:ctx?Math.max(0,(mutated('covered-lockout-follows-expiry')?ctx.expires:Math.min(ctx.expires,ctx.locked_until??ctx.expires))-now):0,request_key,__hash:hashRow?.hash});
-    }
-    // S68(5): after a cancellation the answer is stable until the lockout ends, whether or
-    // not record state changed; retry_after is computed from the context's lockout (S70).
-    if (ctx?.status==='cancelled' && !mutated('covered-cancellation-not-sticky')) refuse('approval_cancelled',{retry_after:Math.max(0,locked-now),request_key});
+    const row=ctx?this.db.prepare("SELECT * FROM pending WHERE context=? ORDER BY (status IN ('pending','approved')) DESC, rowid DESC LIMIT 1").get(ctx.token):undefined;
+    // Off: defer only the running lock answer until after the record-state read.
+    this.connectionResponse(req,{covered:true,context:ctx,record:row,request_key,deferRunningLock:mutated('covered-lock-answer-after-state-read')});
   }
   // S85, "Binding": "Effect-changing configuration ... gets a version
   // stored with each approval record. A changed version means no approval." Each approval
@@ -170,6 +281,19 @@ export class ServerIssued {
     if (mutated('binding-ignored')) return true;
     const made = claims?.effect_hash;
     return made === undefined || made === this.core.effectHash();
+  }
+  // Off: keep a disallowed approval eligible for the ordinary lookup checks.
+  lookupDisallowsApproval(claims,operation,settings) {
+    return !mutated('lookup-ignores-approver-type') &&
+      !this.core.approverTypeAllowed(settings,operation,claims?.approver?.type);
+  }
+  // S85: close an approval of a disallowed type with the settings-change reason.
+  supersedeDisallowedApproval(row,operation,settings) {
+    if (row?.status!=='approved') return false;
+    const claims=JSON.parse(row.claims);
+    if (this.core.approverTypeAllowed(settings,operation,claims?.approver?.type)) return false;
+    this.supersede(row.id,'settings_changed');
+    return true;
   }
   // S67: the lookup of an approved record in the request key's context, the one
   // open-record rule, supersession and staleness (S68(3)), and grant matching (S34).
@@ -187,88 +311,98 @@ export class ServerIssued {
     if (mutated('late-read-replaces-record')) return false;
     return (row.touched??0)>(p.readEpoch??Infinity);
   }
-  // S27/S34/S70: a context admitted at the cap only because a grant
-  // matched is consumed in the same request. Where the grant then no longer matches
-  // inside consumption, the context and its record are removed again, so the request is
-  // answered as one with no approved record at the cap.
-  releaseExempt(c) {
-    if (!c?.capExempt) return;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.db.prepare("DELETE FROM pending WHERE context=? AND status='pending'").run(c.capExempt);
-      this.db.prepare("DELETE FROM contexts WHERE token=? AND status='open' AND NOT EXISTS (SELECT 1 FROM pending WHERE context=contexts.token)").run(c.capExempt);
-      this.db.exec('COMMIT');
-    } catch(e) { this.db.exec('ROLLBACK'); throw e; }
+  // S35: these claims are provisional. No grant-only pending record or context
+  // exists until charge rechecks the live state in the consumption transaction.
+  grantClaims(req,p,grant,ctx,disallowedApproval) {
+    // Off: close the disallowed approval before consumption can see a decline.
+    if (disallowedApproval && mutated('disallowed-approval-superseded-at-lookup'))
+      this.supersede(disallowedApproval.id,'settings_changed');
+    const now=this.core.now(),s=this.core.settings(),id=crypto.randomBytes(24).toString('hex');
+    if(mutated('grant-charge-stages-pending')) {
+      if(p.covered&&!ctx) {
+        ctx={token:crypto.randomBytes(24).toString('hex'),request_key:p.request_key,principal:req.principal,created:now,expires:now+s.pendingLifetime,status:'open'};
+        this.db.prepare('INSERT INTO contexts(token,request_key,principal,created,expires,status) VALUES(?,?,?,?,?,?)').run(ctx.token,ctx.request_key,ctx.principal,ctx.created,ctx.expires,ctx.status);
+        p.contextToken=ctx.token;
+      }
+      if(!this.db.prepare("SELECT 1 FROM pending WHERE hash=? OR (context=? AND status='pending')").get(p.change_hash,ctx?.token??null))
+        this.db.prepare("INSERT INTO pending(id,hash,principal,expires,status,json,context) VALUES(?,?,?,?,'pending',?,?)").run(id,p.change_hash,req.principal,ctx?.expires??now+s.pendingLifetime,JSON.stringify({change:p.change,current:p.current,records:p.records??null,grantMatch:true}),ctx?.token??null);
+    }
+    return {iss:'server',jti:id,iat:now,exp:Math.min(ctx?.expires??Infinity,now+s.maxLifetime),change_hash:p.change_hash,approver:{type:'grant',id:grant.granted_by},grant:{id:grant.id,shape:grant.shape,max_records:grant.max_records,expires:grant.expires}};
+  }
+  // S27/S70: pending, denied and cancelled uncovered records each count once;
+  // covered records count only through their unexpired, unconsumed context.
+  pendingUnits(principal, now, {legacyUncovered=false, replacedId=null}={}) {
+    const statuses=mutated('cap-counts-pending-only') ? "status='pending'" : "status IN ('pending','denied','cancelled')";
+    const contextStatuses=mutated('covered-cap-counts-consumed') ? "('open','denied','cancelled','consumed')" : "('open','denied','cancelled')";
+    const approvedFilter=mutated('covered-cap-ignores-approved')
+      ? "AND NOT EXISTS (SELECT 1 FROM pending WHERE context=contexts.token AND status='approved')" : '';
+    return this.db.prepare(`SELECT count(*) AS count, min(expires) AS first FROM (
+      SELECT expires FROM pending WHERE principal=? AND expires>? AND ${statuses}
+        AND (? OR context IS NULL) AND (? IS NULL OR id<>?)
+      UNION ALL
+      SELECT expires FROM contexts WHERE principal=? AND expires>? AND status IN ${contextStatuses}
+        AND NOT ? ${approvedFilter}
+    )`).get(principal,now,+legacyUncovered,replacedId,replacedId,principal,now,+legacyUncovered);
   }
   coveredLocked(req,p) {
     const now=this.core.now(), s=this.core.settings(), rk=p.request_key;
     const refuse=(code,details)=>{throw Object.assign(Error(code),{code,details});};
-    let ctx=this.contextFor(rk);
+    let ctx=this.contextFor(rk,false);
     if (ctx && ctx.expires<=now && ctx.status!=='consumed') ctx=null;
     if (ctx?.status==='consumed' && !mutated('covered-replay-executes')) // the replay in Core.handle normally answers first
       throw Object.assign(Error('recorded'),{recorded:this.core.outcomeByRequestKey(rk)??{outcome:'unknown',at:now,change_hash:p.change_hash}});
     if (ctx?.status==='consumed') ctx=null; // covered-replay-executes: a new context, a new write
-    const countLive=()=>{
-      let n=this.db.prepare("SELECT (SELECT count(*) FROM pending WHERE principal=? AND expires>? AND context IS NULL AND status IN ('pending','denied','cancelled'))+(SELECT count(*) FROM contexts WHERE principal=? AND expires>? AND status IN ('open','denied','cancelled')) n").get(req.principal,now,req.principal,now).n;
-      if(mutated('covered-cap-counts-consumed'))n+=this.db.prepare("SELECT count(*) n FROM contexts WHERE principal=? AND expires>? AND status='consumed'").get(req.principal,now).n;
-      if(mutated('covered-cap-ignores-approved'))n-=this.db.prepare("SELECT count(*) n FROM contexts WHERE principal=? AND expires>? AND status='open' AND EXISTS (SELECT 1 FROM pending WHERE context=contexts.token AND status='approved')").get(req.principal,now).n;
-      return n;
-    };
-    if(ctx&&mutated('covered-cap-repeats-count-again')&&countLive()>=s.pendingCap)ctx=null;
-    let capExempt=false;
+    // A decision can have arrived since the prelude, while record state was read.
+    if(ctx)this.connectionResponse(req,{covered:true,context:ctx,record:this.db.prepare('SELECT * FROM pending WHERE context=? ORDER BY rowid DESC LIMIT 1').get(ctx.token),request_key:rk});
+    if(ctx&&mutated('covered-cap-repeats-count-again')&&this.pendingUnits(req.principal,now).count>=s.pendingCap)ctx=null;
     if (!ctx) {
       // S27/S70: the limit is checked only when admitting another context. Replacing
       // a record inside a live context adds nothing to its count (test 113). A context
       // counts from creation until consumption or expiry, whatever its record state
       // (including approved but unconsumed, test 125).
-      const count=countLive();
+      const {count,first}=this.pendingUnits(req.principal,now);
       // S34/S35/S27: grant matching precedes the cap. A request that a
       // grant covers creates no approval request: its context is consumed in the same
       // request and never counts ("A context counts toward the limit from its creation
       // until it is consumed", S70), so the cap does not refuse it.
-      capExempt=count>=s.pendingCap&&!mutated('cap-before-grant-match')&&!!this.grants.match(p.change,p.records,req.excludeGrants);
-      if (count>=s.pendingCap&&!capExempt) {
+      const grant=this.grants.match(p.change,p.records,req.excludeGrants);
+      if(grant&&(count<s.pendingCap||!mutated('cap-before-grant-match')))return this.grantClaims(req,p,grant);
+      if (count>=s.pendingCap) {
         if (mutated('cap-refuses-as-required')) refuse('approval_required');
-        const first=this.db.prepare("SELECT min(e) m FROM (SELECT expires e FROM pending WHERE principal=? AND expires>? AND context IS NULL AND status IN ('pending','denied','cancelled') UNION ALL SELECT expires e FROM contexts WHERE principal=? AND expires>? AND status IN ('open','denied','cancelled'))").get(req.principal,now,req.principal,now).m;
         refuse('approval_limit_reached',{open:count,limit:s.pendingCap,retry_after:Math.max(0,(first??now+s.pendingLifetime)-now)});
       }
+      this.contextFor(rk);
       ctx={token:crypto.randomBytes(24).toString('hex'),request_key:rk,principal:req.principal,created:now,expires:now+s.pendingLifetime,status:'open'};
       this.db.prepare('INSERT INTO contexts(token,request_key,principal,created,expires,status) VALUES(?,?,?,?,?,?)').run(ctx.token,ctx.request_key,ctx.principal,ctx.created,ctx.expires,ctx.status);
     }
     p.contextToken=ctx.token;
     // S67 (finding 8): an approval that expired unused is closed before the lookup, so
     // the request is answered as one with no approved record, never approval_expired.
-    this.closeLapsed(ctx.token);
+    // Off: answer a matching approval that fails step 7 with approval_expired.
+    if(mutated('covered-step-seven-answers-expired')) {
+      const row=this.db.prepare("SELECT claims FROM pending WHERE context=? AND hash=? AND status='approved'").get(ctx.token,p.change_hash);
+      if(row&&this.lapsed(JSON.parse(row.claims)))refuse('approval_expired');
+    }
+    this.closeLapsed(ctx.token,req.operation,s);
     // An approved, unconsumed record of the context is matched by its change hash
     // (S68(3)); where the hash differs it is closed as stale and kept.
     let approved=this.db.prepare("SELECT * FROM pending WHERE context=? AND status='approved' AND expires>?").get(ctx.token,now);
-    // S85, "Binding": an approval made under a different value of a
-    // setting that changes what the write does or who may approve is no approval. It is
-    // closed as stale (kept, per S50) and the request is treated as one with no approved
-    // record, so the normal approval request follows.
-    if (approved && approved.hash===p.change_hash) {
-      const claims=JSON.parse(approved.claims);
-      if (this.approvalBinds(claims)) return claims;
-      this.supersede(approved.id); approved=null;
-    }
+    const claims=approved&&JSON.parse(approved.claims);
+    const disallowed=approved&&this.lookupDisallowsApproval(claims,req.operation,s);
+    const voided=approved&&(disallowed||!this.approvalBinds(claims));
+    if (approved && !voided && approved.hash===p.change_hash) return claims;
+    // S68(3) replaces an unmatched approval only where no grant matches. Closing
+    // it earlier would leave a changed context if consumption later failed.
+    const grant=this.grants.match(p.change,p.records,req.excludeGrants);
+    if(grant)return this.grantClaims(req,p,grant,ctx,disallowed?approved:undefined);
     if (approved && this.fresherThan(approved,p)) throw Object.assign(Error('read again'),{reread:true});
+    if (voided) {this.supersede(approved.id,'settings_changed');approved=null;}
     if (approved && !mutated('no-supersede-on-state-change')) this.db.prepare("UPDATE pending SET status='stale', hash=hash||'#'||id WHERE id=?").run(approved.id);
     // S68(7): a stale record is never matched again, also when record state returns.
     if (mutated('stale-record-matches')) {
       const stale=this.db.prepare("SELECT * FROM pending WHERE context=? AND status='stale' AND expires>?").get(ctx.token,now);
       if (stale && stale.hash.split('#')[0]===p.change_hash) return JSON.parse(stale.claims);
     }
-    // S34: a grant match approves the change and is consumed in the consumption transaction.
-    const grant=this.grants.match(p.change,p.records,req.excludeGrants);
-    if (grant) {
-      const open=this.db.prepare("SELECT * FROM pending WHERE context=? AND status='pending'").get(ctx.token);
-      let id=open && open.hash===p.change_hash && JSON.parse(open.json??'{}').grantMatch ? open.id : crypto.randomBytes(24).toString('hex');
-      if (!open) this.db.prepare("INSERT INTO pending(id,hash,principal,expires,status,json,claims,context) VALUES(?,?,?,?,'pending',?,?,?)").run(id,p.change_hash,req.principal,Math.max(now+s.pendingLifetime,grant.expires),JSON.stringify({change:p.change,current:p.current,records:p.records??null,grantMatch:true,covered:true}),null,ctx.token);
-      return {iss:'server',jti:id,iat:now,exp:Math.min(ctx.expires,now+s.maxLifetime),change_hash:p.change_hash,approver:{type:'grant',id:grant.granted_by},grant:{id:grant.id,shape:grant.shape,max_records:grant.max_records,expires:grant.expires},...(capExempt?{capExempt:ctx.token}:{})};
-    }
-    // The grant that admitted this context at the cap no longer matches: no approval
-    // request can be opened at the cap (S27), and nothing is kept.
-    if (capExempt) { this.db.prepare('DELETE FROM contexts WHERE token=?').run(ctx.token); refuse('approval_limit_reached',{open:countLive(),limit:s.pendingCap,retry_after:s.pendingLifetime}); }
     // The context's one open record. A record on which a grant was made is decided
     // (S70): it is closed with that outcome and kept, and a new record is created. The
     // decision closes it in its own transaction (see decision); this covers a record
@@ -282,6 +416,7 @@ export class ServerIssued {
     if (open && open.hash!==p.change_hash && this.fresherThan(open,p)) throw Object.assign(Error('read again'),{reread:true});
     if (open && open.hash!==p.change_hash && !mutated('no-supersede-on-state-change')) { this.supersede(open.id); open=null; }
     if (!open) {
+      if(['denied','cancelled'].includes(ctx.status))this.reopenEnded(ctx);
       const id=crypto.randomBytes(24).toString('hex');
       const display={change:p.change,current:p.current,records:p.records??null,covered:true};
       this.db.prepare('INSERT INTO pending(id,hash,principal,expires,status,json,claims,context) VALUES(?,?,?,?,?,?,?,?)').run(id,p.change_hash,req.principal,ctx.expires,'pending',JSON.stringify(display),null,ctx.token);
@@ -301,37 +436,45 @@ export class ServerIssued {
   // hour after the decision, or the record's own expiry where that is sooner. The pending
   // lifetime setting never extends it past one hour.
   static LOCKOUT_SECONDS = 3600;
-  lockoutEnd(row) { if (mutated('lockout-follows-expiry')) return row.expires; return Math.min(row.expires, row.locked_until ?? row.expires); }
-  lockedNow(row) { return ['denied','cancelled'].includes(row.status) && this.lockoutEnd(row) <= this.core.now(); }
+  lockoutEnd(row) {
+    if (mutated('lockout-follows-expiry')||(row?.request_key!==undefined&&mutated('covered-lockout-follows-expiry'))) return row.expires;
+    return Math.min(row.expires, row.locked_until ?? row.expires);
+  }
+  lockRunning(row) { return lockIsRunning(row,row?this.lockoutEnd(row):0,this.core.now()); }
+  reopenEnded(ctx) {
+    this.db.prepare("UPDATE contexts SET status='open', locked_until=NULL, client_action=NULL WHERE token=?").run(ctx.token);
+    this.db.prepare("UPDATE pending SET hash=hash||'#'||id WHERE context=? AND status IN ('denied','cancelled') AND instr(hash,'#')=0").run(ctx.token);
+  }
+  releaseEndedLock(record) {
+    this.db.prepare("UPDATE pending SET hash=hash||'#'||id WHERE id=? AND instr(hash,'#')=0").run(record.id);
+  }
   lookupLocked(req,p) {
+    const responseAction=req.inputResponses?.approve?.action;
+    const now=this.core.now(),s=this.core.settings();
+    // Off: count covered rows directly and move an ended lock aside before checking the cap.
+    const legacyCap=mutated('cap-uses-legacy-uncovered-lookup');
+    let retire, deleteRetired=false;
     let r=this.db.prepare('SELECT * FROM pending WHERE hash=?').get(p.change_hash);
+    // A dismissal must leave the store alone; approvalStands checks the type separately.
+    const disallowed=responseAction!=='cancel' && responseAction!=='decline' && r?.status==='approved' &&
+      this.lookupDisallowsApproval(JSON.parse(r.claims),req.operation,s);
+    if (disallowed) {retire=r;r=null;}
     const retained=r?.status==='consumed'&&JSON.parse(r.claims??'{}').grant;
     if(mutated('grant-double-execution')&&r?.status==='consumed'&&JSON.parse(r.claims??'{}').grant){this.db.prepare('DELETE FROM pending WHERE id=?').run(r.id);r=null;}
-    if (r && r.expires<=this.core.now()&&!retained) { this.db.prepare('DELETE FROM pending WHERE id=?').run(r.id); r=null; }
-    // Item 4: once an hour has passed since a denial or a cancellation, the lockout is over
-    // even when the record (which still counts toward the cap) has not expired. The record
-    // gives up the change hash so a new request for the same change can open a record.
-    if (r && this.lockedNow(r)) { this.db.prepare("UPDATE pending SET hash=hash||'#'||id WHERE id=? AND instr(hash,'#')=0").run(r.id); r=null; }
-    const act=req.inputResponses?.approve?.action, veto=act==='decline' || act==='cancel';
+    const keepExpiredApproval=approvedWindowEnd(r)>now;
+    if (r && r.expires<=now&&!retained&&!keepExpiredApproval&&responseAction!=='decline') {
+      if(responseAction!=='cancel') {retire=r;deleteRetired=true;}
+      r=null;
+    }
+    if(r)p.approvalInfo={id:r.id,expires:r.expires};
+    const createOnVeto=(responseAction==='decline'||(responseAction==='cancel'&&mutated('cancel-voids')))&&!r&&mutated('veto-creates-pending');
+    this.connectionResponse(req,{covered:false,record:r,change_hash:p.change_hash});
+    if (r && ['denied','cancelled'].includes(r.status) && !this.lockRunning(r)) {
+      if (legacyCap) this.releaseEndedLock(r);
+      else retire=r;
+      r=null;
+    }
     const refuse=(code,details)=>{ throw Object.assign(Error(code),{code,details}); };
-    const until=x=>({retry_after:Math.max(0,this.lockoutEnd(x)-this.core.now())});
-    if (mutated('decline-erases-denial') && act==='decline' && r?.status==='denied') {
-      this.db.prepare('DELETE FROM pending WHERE id=?').run(r.id);r=null;
-    }
-    if (r?.status==='denied') refuse('approval_denied',until(r)); // S31: no connection response changes a denial
-    const ignoreApprovedDecline=mutated('ignore-decline') && act==='decline' && r?.status==='approved';
-    const createOnVeto=mutated('veto-creates-pending') && veto && !r;
-    if (veto && !ignoreApprovedDecline && !createOnVeto) { // S30: the connection may veto, never approve; a veto creates no record
-      if (r && ['pending','approved'].includes(r.status)) {
-        this.db.prepare("UPDATE pending SET status='cancelled', locked_until=? WHERE id=?").run(Math.min(r.expires,this.core.now()+ServerIssued.LOCKOUT_SECONDS),r.id);
-        this.core.audit('decision',{principal:req.principal,operation:req.operation},{change_hash:p.change_hash,issuer:'server',receipt_id:r.id},'cancelled');
-      }
-      refuse('approval_cancelled',r ? until(r) : {retry_after:0});
-    }
-    if (mutated('cancel-not-sticky') && r?.status==='cancelled') {
-      this.db.prepare('DELETE FROM pending WHERE id=?').run(r.id);r=null;
-    }
-    if (r?.status==='cancelled') refuse('approval_cancelled',until(r)); // stays cancelled until the record expires
     // S80/S69(1): a change whose approval was consumed never opens an approval record and
     // never matches a grant again; the repeat is answered with the recorded outcome.
     if (!mutated('replay-bare-approval-used') && !mutated('grant-double-execution')) {
@@ -340,11 +483,13 @@ export class ServerIssued {
     }
     // S85, "Binding": a person's approval made under a different
     // value of a setting that changes what the write does or who may approve is no
-    // approval. The record is closed as stale (kept, S50) and the request is treated as
+    // approval. The record is closed as superseded (kept, S50) and the request is treated as
     // one with no approved record; if a grant matches it still runs under the grant.
     if (r?.status==='approved' && !this.approvalBinds(JSON.parse(r.claims??'{}'))) {
-      this.supersede(r.id); r=null;
+      retire=r;r=null;
     }
+    // Off: reask-on-approved wrongly gates a page approval on the elicitation path.
+    if (r?.status==='approved' && r.elicitations>=ELICITATION_BOUND && req.inputResponses?.approve?.action==='accept' && mutated('reask-on-approved')) refuse('approval_required',{});
     if (r?.status==='approved'||r?.status==='consumed') return JSON.parse(r.claims);
     if(mutated('grant-from-connection')&&(req.args?.grant||req.inputResponses?.approve?.content?.grant)) {
       const change=structuredClone(p.change);delete change.arguments.grant;const who={id:'test-person',authenticated:true};
@@ -352,42 +497,37 @@ export class ServerIssued {
     }
     const grant=this.grants.match(p.change,p.records,req.excludeGrants);
     if(grant) {
-      // S35/S50: the person's record for this change is closed as superseded in the same
-      // atomic step as the consumption (grants.charge), never here: if the charge fails
-      // and the unit rolls back, the person's record is still pending. A record an
-      // earlier grant request for the same change opened is reused, so simultaneous
-      // requests still share one consumption.
-      if (mutated('supersede-at-lookup') && r?.status==='pending' && !JSON.parse(r.json??'{}').grantMatch) {
+      // S35/S50: existing records are superseded only with consumption.
+      if (mutated('supersede-at-lookup') && r?.status==='pending') {
         mutated('supersede-deletes-record') ? this.db.prepare('DELETE FROM pending WHERE id=?').run(r.id) : this.supersede(r.id);
-        r=null;
       }
-      let id=null;
-      if (r?.status==='pending' && JSON.parse(r.json??'{}').grantMatch) id=r.id;
-      if (!id) {
-        id=crypto.randomBytes(24).toString('hex');
-        if (!r) {
-          const open=this.db.prepare("SELECT count(*) n FROM pending WHERE principal=? AND expires>? AND status IN ('pending','denied','cancelled')").get(req.principal,this.core.now()).n;
-          if(open<this.core.settings().pendingCap)this.db.prepare("INSERT INTO pending(id,hash,principal,expires,status,json,claims) VALUES(?,?,?,?,'pending',?,NULL)").run(id,p.change_hash,req.principal,this.core.now()+this.core.settings().pendingLifetime,JSON.stringify({change:p.change,current:p.current,records:p.records??null,grantMatch:true}));
-        }
-      }
-      return {iss:'server',jti:id,iat:this.core.now(),exp:this.core.now()+this.core.settings().maxLifetime,change_hash:p.change_hash,approver:{type:'grant',id:grant.granted_by},grant:{id:grant.id,shape:grant.shape,max_records:grant.max_records,expires:grant.expires}};
+      return this.grantClaims(req,p,grant,undefined,disallowed?retire:undefined);
     }
     // A grant decision sealed its page without approving the shown change.
-    if(r?.status==='pending'&&this.db.prepare('SELECT 1 FROM page_decisions WHERE record=?').get(r.id)){this.db.prepare('DELETE FROM pending WHERE id=?').run(r.id);r=undefined;}
+    if(r?.status==='pending'&&this.db.prepare('SELECT 1 FROM page_decisions WHERE record=?').get(r.id)){retire=r;deleteRetired=true;r=null;}
 
     if (mutated('accept-connection-accept') && (req.inputResponses?.approve?.action==='accept' || req.args?.confirmation)) return {iss:'server',jti:crypto.randomUUID(),iat:this.core.now(),exp:this.core.now()+300,change_hash:p.change_hash,approver:{type:'person',id:'connection'}};
     if (!r) {
-      const statuses=mutated('cap-counts-pending-only') ? "status='pending'" : "status IN ('pending','denied','cancelled')";
-      const count=this.db.prepare(`SELECT count(*) n FROM pending WHERE principal=? AND expires>? AND ${statuses}`).get(req.principal,this.core.now()).n;
-      if (count<this.core.settings().pendingCap) {
+      const {count,first}=this.pendingUnits(req.principal,now,{
+        legacyUncovered:legacyCap,replacedId:deleteRetired?retire.id:null,
+      });
+      if (count<s.pendingCap) {
+        if (deleteRetired) this.db.prepare('DELETE FROM pending WHERE id=?').run(retire.id);
+        else if (retire?.status==='approved') this.supersede(retire.id,'settings_changed');
+        else if (retire) this.releaseEndedLock(retire);
         const id=crypto.randomBytes(24).toString('hex'); const display={change:p.change,current:p.current,records:p.records ?? null};
-        this.db.prepare("INSERT INTO pending(id,hash,principal,expires,status,json,claims) VALUES(?,?,?,?,'pending',?,NULL)").run(id,p.change_hash,req.principal,this.core.now()+this.core.settings().pendingLifetime,JSON.stringify(display));
-        this.notify(req.account,id,req.principal,this.core.now()+this.core.settings().pendingLifetime);
-      } else if (!mutated('cap-refuses-as-required')) { // S27: at the cap say so, never "approval required"
-        const first=this.db.prepare(`SELECT min(expires) e FROM pending WHERE principal=? AND expires>? AND ${statuses}`).get(req.principal,this.core.now()).e;
-        refuse('approval_limit_reached',{open:count,limit:this.core.settings().pendingCap,retry_after:Math.max(0,first-this.core.now())});
+        const expiry=now+s.pendingLifetime;
+        this.db.prepare("INSERT INTO pending(id,hash,principal,expires,status,json) VALUES(?,?,?,?,'pending',?)").run(id,p.change_hash,req.principal,expiry,JSON.stringify(display));
+        this.notify(req.account,id,req.principal,expiry);
+      } else {
+        // Keep the settings-change closure even when the cap prevents replacement.
+        if (disallowed) this.supersede(retire.id,'settings_changed');
+        if (!mutated('cap-refuses-as-required')) // S27: at the cap say so, never "approval required"
+          refuse('approval_limit_reached',{open:count,limit:s.pendingCap,retry_after:Math.max(0,first-now)});
       }
     }
+    const pending=this.db.prepare("SELECT id,expires FROM pending WHERE hash=? AND status='pending'").get(p.change_hash);
+    if(pending)p.approvalInfo=pending;
     const code=createOnVeto ? 'approval_cancelled' : 'approval_required';
     throw Object.assign(Error(code),{code});
   }
@@ -413,25 +553,37 @@ export class ServerIssued {
   // S84 with S67: lowering the pending lifetime takes effect for existing records and for
   // existing contexts, not just for new ones. A covered context expires no later than its
   // creation plus the lifetime now in force, so a person cannot approve into a context the
-  // new limit has already closed. A record that is not in a context expires at the new
-  // limit measured from now; its lockout cannot outlive it. Neither the refusal's
-  // `pending_expires` (the context's expiry, S90) nor a page reads a later time.
+  // new limit has already closed. For an uncovered record the new pending limit is measured
+  // from now. S30 preserves the person's approval window, including after a decline.
   tightenLifetime(seconds) {
     if (mutated('tightening-waits-for-new-records')) return;
     const now=this.core.now();
     // A context expires no later than its creation plus the lifetime now in force.
     if (!mutated('covered-context-outlives-tightening'))
-      this.db.prepare("UPDATE contexts SET expires=MIN(expires,created+?) WHERE status IN ('open','denied','cancelled') AND expires>created+?").run(seconds,seconds);
+      this.db.prepare("UPDATE contexts SET expires=created+?, locked_until=MIN(locked_until,created+?) WHERE status IN ('open','denied','cancelled') AND expires>created+?").run(seconds,seconds,seconds);
     // A record that is not in a context expires at the new limit measured from now; a
     // record in a context never outlives that context (S67: "No pending or approved record
     // outlives its context").
-    this.db.prepare("UPDATE pending SET expires=MIN(expires,?) WHERE context IS NULL AND status IN ('pending','approved','denied','cancelled') AND expires>?").run(now+seconds,now);
+    const uncoveredStatuses=mutated('decline-keeps-original-pending-lifetime')
+      ? "('pending','denied','cancelled')" : "('pending','approved','expired','denied','cancelled')";
+    const pendingEnd=now+seconds;
+    const uncovered=this.db.prepare(`SELECT id,status,expires,claims FROM pending WHERE context IS NULL AND status IN ${uncoveredStatuses} AND expires>?`).all(pendingEnd);
+    const shorten=this.db.prepare('UPDATE pending SET expires=? WHERE id=?');
+    for (const row of uncovered) {
+      // Off: clip the window of a declined or an unused approval, respectively.
+      const keepWindow=row.status==='cancelled'
+        ? !mutated('tightening-clips-approved-decline') : !mutated('tightening-clips-live-approval');
+      const windowEnd=keepWindow?approvedWindowEnd(row,undefined,pendingEnd):0;
+      shorten.run(Math.min(row.expires,windowEnd||pendingEnd),row.id);
+    }
     this.db.prepare("UPDATE pending SET expires=(SELECT MIN(contexts.expires,pending.expires) FROM contexts WHERE contexts.token=pending.context) WHERE context IS NOT NULL AND status IN ('pending','approved','denied','cancelled') AND EXISTS (SELECT 1 FROM contexts WHERE contexts.token=pending.context)").run();
     this.db.prepare("UPDATE pending SET locked_until=MIN(locked_until,expires) WHERE locked_until IS NOT NULL AND locked_until>expires").run();
   }
   // S50/S68(6): close a record as superseded, keeping it and its page; its hash is
   // moved aside so the change hash can belong to the consuming record.
-  supersede(id) { this.db.prepare("UPDATE pending SET status='superseded', hash=hash||'#'||id WHERE id=?").run(id); }
+  supersede(id, reason) {
+    this.db.prepare("UPDATE pending SET status='superseded', hash=hash||'#'||id, json=CASE WHEN ? IS NULL THEN json ELSE json_set(json,'$.superseded_reason',?) END WHERE id=?").run(reason??null,reason??null,id);
+  }
   // S22 with S76: whether this signed-in person may decide the request.
   // S22 is unchanged in every model: the person must hold, in the account, the permission
   // to make the change (a grant applies the same rule at S46). The approver model only
@@ -507,7 +659,6 @@ export class ServerIssued {
       return {approved:!!approve,usable_until:c.exp};
     });
   }
-  grantFallback(req,p,c) {return this.core.handle({...req,excludeGrants:[...(req.excludeGrants??[]),c.grant.id]});}
   recordGrant(id,person,max_records,terms,expiry,session,shape) {
     return this.decision(id,person,'grant',{max_records,...terms,shape},session,(r,displayed_at)=>{const offered=JSON.parse(this.db.prepare('SELECT shapes FROM page_offers WHERE record=? AND session=?').get(id,session)?.shapes??'[]');if(!offered.includes(shape))throw Error('shape not offered on this page');return {...this.grants.create(r.display.change,person,max_records,expiry(),displayed_at,shape,r.display.records,this.requestKeyOf(r)),change_hash:r.hash};});
   }
@@ -533,7 +684,11 @@ export class ServerIssued {
     // A consumed record is kept at least until its stored expiry, which consumption set to
     // the retention floor (S13, S35). A grant-consumed record is kept until its grant
     // expires, as S35 requires, and a consumed context's record until its context ends.
-    for(const row of this.db.prepare('SELECT id,status,expires,claims,json FROM pending WHERE expires<=?').all(this.core.now())) {
+    for(const row of this.db.prepare('SELECT id,status,expires,claims,json,context FROM pending WHERE expires<=?').all(this.core.now())) {
+      if(!row.context&&approvedWindowEnd(row)>this.core.now())continue;
+      // Outcomes are retained beyond the floor. Keep the request that supplies the
+      // sibling notice for as long as its retained outcome is unknown (S80/S69(3)).
+      if(row.status==='consumed' && !mutated('unknown-notice-follows-pending') && !(mutated('unknown-dropped-without-tag')&&!acceptsChangeTag(JSON.parse(row.json).change.operation)) && this.core.outcomeByJti('server',row.id)?.outcome==='unknown')continue;
       if(!JSON.parse(row.claims??'{}').grant) this.db.prepare('DELETE FROM pending WHERE id=?').run(row.id);
     }
   }
@@ -551,12 +706,15 @@ export class ServerIssued {
     if (!r) return undefined;
     // S68(6)/S70: a record closed at consumption says that the change already ran
     // under another approval; it is never matched or decided again.
-    if (r.status==='superseded') return {kind:'superseded'};
+    if (r.status==='superseded') return {kind:r.display.superseded_reason??'superseded'};
     let c={};try {c=JSON.parse(r.claims??'{}');}catch {}
+    if (r.status==='approved' &&
+        !this.core.approverTypeAllowed(this.core.settings(),r.display.change.operation,c?.approver?.type)) return {kind:'settings_changed'};
     if (c.grant && ['approved','consumed'].includes(r.status)) {const g=this.grants.get(c.grant.id);return {kind:'grant',at:g?.made_at??c.iat,...(mutated('grant-outcome-stale')?{}:{usedAt:c.iat})};}
     if (r.expires<=this.core.now()) return undefined;
     if (r.status==='approved'||r.status==='consumed') return {kind:'approve',at:c.iat,until:c.exp,used:r.status==='consumed',...(r.status==='consumed'?{usedAt:this.consumedAt(id)}:{})};
     if (r.status==='denied') return {kind:'deny',at:c.iat};
+    if (r.status==='cancelled') return {kind:'cancelled',client_action:r.client_action};
     return undefined;
   }
   // When the shown change of a page-made grant ran under that grant, if it did.
@@ -578,7 +736,7 @@ export class ServerIssued {
     if (!r) return this.contextPage(id,person,session);
     if(r.expires<=this.core.now())throw Error('expired');
     if(r.status!=='pending')throw Error('expired or decided'); // S50: only a pending record is shown as open
-    return this.renderRecord(r,person,session);
+    return {...this.renderRecord(r,person,session),siblings:this.earlierRequests(r.display.change)};
   }
   renderRecord(r,person,session) {
     // S53: "Before rendering a change, the server MUST check that the signed-in person
@@ -640,13 +798,14 @@ export class ServerIssued {
       let at; try { at=JSON.parse(this.db.prepare("SELECT claims FROM pending WHERE context=? AND status='denied' ORDER BY rowid DESC LIMIT 1").get(token)?.claims??'{}').iat; } catch {}
       return {kind:'deny',at};
     }
-    if (ctx.status==='cancelled') return {kind:'cancelled'};
+    if (ctx.status==='cancelled') return {kind:'cancelled',client_action:ctx.client_action};
     // An open context can still hold the decision the page recorded: an approved
     // record, or a grant-decided one (S50's repeated-decision rule applies first, S68(4)).
-    const approved=this.db.prepare("SELECT claims FROM pending WHERE context=? AND status='approved' ORDER BY rowid DESC LIMIT 1").get(token);
+    const approved=this.db.prepare("SELECT claims,json FROM pending WHERE context=? AND status='approved' ORDER BY rowid DESC LIMIT 1").get(token);
     if (approved) {
       try {
         const c=JSON.parse(approved.claims);
+        if (!this.core.approverTypeAllowed(this.core.settings(),JSON.parse(approved.json).change.operation,c.approver?.type)) return {kind:'settings_changed'};
         // S67/S50 (finding 8): an approval that expired unused is not shown as usable.
         if (this.lapsed(c) && !mutated('covered-expired-approval-refused')) return {kind:'lapsed',at:c.iat,until:c.exp};
         return {kind:'approve',at:c.iat,until:c.exp,used:false};
@@ -700,19 +859,21 @@ export class ServerIssued {
     // record state is copied in"); a value copied in earlier is read again, and one with
     // no RFC 8785 form is not mistaken for the request's input (S67).
     const p=this.core.prepare({account:change0.account,principal:change0.principal,operation:change0.operation,args:mutated('page-rebuilds-from-copied-value')?change0.arguments:requestArguments(change0)});
+    // A settings change takes precedence over lapse or staleness on the page as well.
+    let approved=this.db.prepare("SELECT * FROM pending WHERE context=? AND status='approved'").get(token);
+    let replaced=this.supersedeDisallowedApproval(approved,change0.operation,this.core.settings());
     // S67 (finding 8): an approval that expired unused is closed, and is not shown as usable.
     this.closeLapsed(token);
-    const approved=this.db.prepare("SELECT * FROM pending WHERE context=? AND status='approved' AND expires>?").get(token,now);
-    if (approved && approved.hash===p.change_hash) {
-      const c=JSON.parse(approved.claims);
-      // S85, "Binding": an approval made under a different effect
-      // configuration is not shown as usable. It is closed as stale below and the page
-      // shows the current request for a decision.
-      if (this.approvalBinds(c)) return {contextOutcome:{kind:'approve',at:c.iat,until:c.exp,used:false}};
+    approved=this.db.prepare("SELECT * FROM pending WHERE context=? AND status='approved' AND expires>?").get(token,now);
+    if (approved) {
+      const claims=JSON.parse(approved.claims);
+      const binds=this.approvalBinds(claims);
+      if (!binds && !mutated('page-voided-approval-goes-stale')) this.supersede(approved.id,'settings_changed');
+      else if (binds && approved.hash===p.change_hash)
+        return {contextOutcome:{kind:'approve',at:claims.iat,until:claims.exp,used:false}};
+      else this.db.prepare("UPDATE pending SET status='stale', hash=hash||'#'||id WHERE id=?").run(approved.id);
+      replaced=true;
     }
-    // Whether this render replaced a record under S68(3).
-    let replaced=false;
-    if (approved) { this.db.prepare("UPDATE pending SET status='stale', hash=hash||'#'||id WHERE id=?").run(approved.id); replaced=true; }
     let open=this.db.prepare("SELECT * FROM pending WHERE context=? AND status='pending'").get(token);
     // The read above was made inside this atomic step, so no record it would replace can
     // have been created, rendered or decided after it began (S67).
@@ -741,7 +902,9 @@ export class ServerIssued {
     const d=this.renderRecord(r,person,session);
     // S70: the page tells the approver that an earlier approval was not used because it
     // no longer matched, and shows the current request for a decision.
-    const staleNotice=!!this.db.prepare("SELECT 1 FROM pending WHERE context=? AND status='stale'").get(token);
+    const staleNotice=this.db.prepare(`SELECT status FROM pending WHERE context=?
+      AND (status='stale' OR (status='superseded' AND json_extract(json,'$.superseded_reason')='settings_changed'))
+      ORDER BY rowid DESC LIMIT 1`).get(token)?.status==='stale';
     // S70: the page shows the new pending record for a decision and the earlier grant
     // as history.
     const grantHistory=this.grantOutcomeOf(token);
@@ -752,7 +915,8 @@ export class ServerIssued {
     return {...d,recordId:open.id,contextToken:token,covered:true,staleNotice,grantHistory,siblings};
   }
   earlierRequests(change) {
-    if (mutated('covered-earlier-requests-hidden')) return [];
+    // Reuse the existing sibling lookup and its Off hook for default pages too.
+    if (mutated('covered-earlier-requests-hidden') || (!this.core.settings().preconditions && mutated('default-tag-page-silent'))) return [];
     // S69(4): "a request from the same principal in the same account that differs only in
     // this argument". The comparison is on the request's own arguments (S67: "before any
     // value derived from record state is copied in"), so a copy whose source changed in
@@ -760,13 +924,21 @@ export class ServerIssued {
     // that has no RFC 8785 form cannot fail the page (S67).
     const strip=c=>{const a=mutated('sibling-compares-copied-value')?structuredClone(c.arguments):requestArguments(c);delete a.change_tag;return jcsTotal(a);};
     const mine=strip(change),out=[];
-    for (const row of this.db.prepare("SELECT id,context,json,claims,status FROM pending WHERE status IN ('denied','cancelled','consumed')").all()) {
+    for (const row of this.db.prepare("SELECT id,context,json,claims,status,client_action FROM pending WHERE status IN ('denied','cancelled','consumed')").all()) {
       try {
         const c=JSON.parse(row.json).change;
         if (!c || c.account!==change.account || c.principal!==change.principal || c.operation!==change.operation) continue;
-        if (strip(c)!==mine) continue;
+        if (strip(c)!==mine || jcsTotal(requestArguments(c))===jcsTotal(requestArguments(change))) continue;
         let at; try { at=JSON.parse(row.claims??'{}').iat; } catch {}
         const item={status:row.status,at};
+        if (row.status==='cancelled') {
+          const decision=this.db.prepare(`SELECT json_extract(json,'$.timestamp') AS at FROM audit
+            WHERE json_extract(json,'$.record_phase')='decision' AND json_extract(json,'$.outcome')='cancelled'
+            AND json_extract(json,'$.action_detail.receipt_id')=? ORDER BY seq DESC LIMIT 1`).get(row.id);
+          item.client_action=row.client_action;
+          // Off: leave the approval issue time on the cancellation notice.
+          if(!mutated('sibling-notice-uses-issue-time'))item.at=decision?.at;
+        }
         // S69(3) (cold read, finding 11): "the approval page for a request that differs
         // only in the distinguishing argument MUST say that an earlier write's outcome
         // is not known." A consumed record is reported with the outcome recorded for
@@ -778,7 +950,7 @@ export class ServerIssued {
           const key=row.context?this.contextOf(row.context)?.request_key:undefined;
           // The outcome is recorded as unknown from the moment of consumption; while this
           // instance knows the execution is running, the page says so (S69(5)).
-          item.outcome=key!==undefined&&this.core.inFlight.has('rk:'+key)?'in_progress':recorded?.outcome ?? 'unknown';
+          item.outcome=this.core.inFlight.has(key!==undefined?'rk:'+key:'server:'+row.id)?'in_progress':recorded?.outcome ?? 'unknown';
           if (recorded?.at!==undefined) item.at=recorded.at;
         }
         out.push(item);

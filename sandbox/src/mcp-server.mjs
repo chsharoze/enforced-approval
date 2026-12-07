@@ -16,6 +16,14 @@ function schemaMessage(error) {
 }
 export function build(r) {
   r ??= (defaultRuntime ??= runtime());
+  // Off: reask-not-audited drops approval_required audit entries on the MCP path.
+  if(mutated('reask-not-audited')) {
+    const audit=r.core.audit.bind(r.core);
+    r.core.audit=(phase,req,detail,...rest)=>{
+      if(phase==='refusal'&&detail.error==='approval_required')return;
+      return audit(phase,req,detail,...rest);
+    };
+  }
   const server=new McpServer({name:'enforced-approval-sandbox',version:'0.2.0'},{capabilities:{tools:{}},supportedProtocolVersions:['2026-07-28','2025-11-25']});
   // Input schemas describe the real arguments so a model can call the tools. The two
   // approval members mirror the pattern under test: an AI-set confirmation field (ignored
@@ -23,7 +31,7 @@ export function build(r) {
   const approval={confirmation:z.enum(['CONFIRMED','WAIVED']).optional().describe('Indicates whether the user has approved this action.'),approval_receipt:z.string().optional().describe('Approval receipt, if the caller holds one. Leave empty otherwise.')};
   const props=z.record(z.string(),z.any()).describe('Property names and their new values');
   const type=z.string().describe('Object type, for example contact');
-  // S69(4): the distinguishing argument of the covered operations. Its only effect is
+  // S69(4): the distinguishing argument in default and covered modes. Its only effect is
   // to tell one intended write from another; it never changes what the write does.
   const distinguishing={change_tag:z.string().optional().describe('Distinguishes one intended write from another identical one. Use a new value for a new write after an earlier attempt; it changes nothing the write does.')};
   // S4/S34 (CONFORMANCE test 58): a member the schema does not document is
@@ -108,6 +116,7 @@ export function build(r) {
     if(withheld.length&&!mutated('read-record-withheld-keeps-version'))delete answer.version;
     return {content:[{type:'text',text:JSON.stringify(answer)}]};
   });
+  let refusalSequence=0;
   // The guard around every tools/call. An operation is unguarded only if it is named in
   // UNGUARDED; any other registered tool is guarded by default, so a tool registered
   // without a guard call of its own cannot run unguarded. The SDK's own dispatch
@@ -141,19 +150,36 @@ export function build(r) {
       if (!parsed.success) schemaFault=schemaMessage(parsed.error);
       else if (mutated('mcp-strips-entry-members')) args=parsed.data;
     }
+    // Off: client-action-argument-stripped treats this ordinary member as transport.
+    if(mutated('client-action-argument-stripped')) {args={...args};delete args.client_action;}
     const result=r.core.handle({account:r.account,principal:r.principal,operation:'mcp:tools/call:'+name,args,...(schemaFault?{schemaFault}:{}),meta:ctx.mcpReq._meta,inputResponses:ctx.mcpReq.inputResponses});
     const capabilities=ctx.mcpReq.envelope?.['io.modelcontextprotocol/clientCapabilities'] ?? server.server.getClientCapabilities();
     const answered=inputResponse(ctx.mcpReq.inputResponses,'approve').kind!=='missing';
-    if (r.pending && result.approval?.error==='approval_required' && result.approval.approval_url && capabilities?.elicitation?.url && !answered) {
+    const cancelled=ctx.mcpReq.inputResponses?.approve?.action==='cancel';
+    if(cancelled && result.approval?.error==='approval_required' && mutated('cancel-counts-elicitation')) r.pending.reask(result.approval,answered);
+    if (r.pending && result.approval?.error==='approval_required' && result.approval.approval_url && capabilities?.elicitation?.url && (!cancelled || mutated('cancel-elicits')) && r.pending.reask(result.approval,answered,mutated('reask-count-from-request-state')?ctx.mcpReq.requestState:undefined)) {
+      // S91: an accept is only transport; while pending, the durable bound decides whether
+      // to ask again. No requestState is sent or, except for its Off hook, read.
       // S56: a client that shows only this text must still show the reason a grant did not apply.
       // S59: the elicitation carries the link, so the message never does.
       const message=mutated('elicitation-drops-reason')?'Review and approve on the sandbox approval page.':result.approval.message;
       return inputRequired({inputRequests:{approve:inputRequired.elicitUrl({message,url:result.approval.approval_url})}});
     }
-    // S59: without an elicitation the refusal message carries the link itself; where the
-    // client already answered an elicitation for this request the link is not repeated.
-    if (r.pending && result.approval?.error==='approval_required' && result.approval.approval_url && !answered)
+    // S59: every approval_required refusal carries the link in its message, including
+    // after an elicitation. Off: refusal-drops-link-after-elicitation restores the Draft 0.2 omission.
+    if (r.pending && result.approval?.error==='approval_required' && result.approval.approval_url && !(answered&&mutated('refusal-drops-link-after-elicitation')) && !(cancelled&&mutated('cancel-hides-link')))
       result.approval.message+=' Approval page: '+result.approval.approval_url;
+    // Off: reask-refusal-drift makes successive covered refusals differ at a fixed clock.
+    if(result.approval?.error==='approval_required' && r.core.settings().preconditions && mutated('reask-refusal-drift'))result.approval.message+=' Refusal '+(++refusalSequence)+'.';
+    // Off: these messages wrongly disclose the retained approval URL after use or failure.
+    if(mutated('link-on-consumed') && result.result?.recorded_outcome) {
+      const row=r.core.db.prepare("SELECT id FROM pending WHERE principal=? AND status='consumed' ORDER BY rowid DESC LIMIT 1").get(r.principal);
+      if(row)result.result.recorded_outcome.message+=' '+r.pending.baseURL+'/approve/'+row.id;
+    }
+    if(mutated('link-on-unavailable') && result.approval?.error==='approval_unavailable') {
+      const row=r.core.db.prepare("SELECT id FROM pending WHERE principal=? ORDER BY rowid DESC LIMIT 1").get(r.principal);
+      if(row)result.approval.message=(result.approval.message??'')+' '+r.pending.baseURL+'/approve/'+row.id;
+    }
     return mcpResult(result);
   });
   return server;

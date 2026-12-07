@@ -219,5 +219,72 @@
 | 217 | A short configured state key is refused at start | PASS |  |
 | 218 | A start value that disagrees with the store is refused; preconditions cannot be changed live | PASS |  |
 | 219 | An MCP schema fault reaches the core as invalid_input | PASS |  |
+| 220 | Asked again while pending | PASS |  |
+| 221 | The bound | PASS |  |
+| 222 | The count survives a replaced record and a displayed page | PASS |  |
+| 223 | accept carries no authority and is verified like any other request | PASS |  |
+| 224 | The link | PASS |  |
+| 225 | client_action | PASS |  |
+| 226 | A connection veto is not a person act | PASS |  |
+| 227 | A client cancel is not a decision | PASS |  |
+| 228 | Distinguishing argument on an operation that is not covered | PASS |  |
+| 229 | Unknown outcome is not decided by record state | PASS |  |
+| 230 | An unknown outcome is kept and shown, on an operation that is not covered | PASS |  |
+| 231 | Consumption rechecks covered superseded | PASS |  |
+| 232 | Consumption rechecks covered binding | PASS |  |
+| 233 | Consumption rechecks covered tightened | PASS |  |
+| 234 | Consumption rechecks uncovered invalid approvals | PASS |  |
+| 235 | Connection answers ignore page views after expired | PASS |  |
+| 236 | Connection answers ignore page views after tightened | PASS |  |
+| 237 | CAN-C person reader | PASS |  |
+| 238 | CAN-C grant reader | PASS |  |
+| 239 | CAN-C person non-reader | PASS |  |
+| 240 | CAN-C grant non-reader | PASS |  |
+| 241 | DEN-C person reader | PASS |  |
+| 242 | DEN-C grant reader | PASS |  |
+| 243 | DEN-C person non-reader | PASS |  |
+| 244 | DEN-C grant non-reader | PASS |  |
+| 245 | Schema refusal precedes responses on covered operations | PASS |  |
+| 246 | Schema refusal precedes responses on uncovered operations | PASS |  |
+| 247 | Sibling notices report cancellation cause and time | PASS |  |
+| 248 | Consumption does not run a change twice through a grant | PASS |  |
+| 249 | Cap counts both covered contexts and uncovered records | PASS |  |
+| 250 | Ended uncovered lock at the cap leaves the store unchanged | PASS |  |
+| 251 | Future-issued covered approval follows all three response rows | PASS |  |
+| 252 | Uncovered approval outliving its pending lifetime still declines | PASS |  |
+| 253 | Covered receipt refusals retain their precedence and shape | PASS |  |
+| 254 | Consumption rechecks an expired covered context | PASS |  |
+| 255 | Repeated consumption recheck failure is unavailable | PASS |  |
+| 256 | Decline cancels only the current record after a stale replacement | PASS |  |
+| 257 | Interleaved unknown consumption replays without an extra execution | PASS |  |
+| 258 | Covered lock answers omit hash and skip record reads | PASS |  |
+| 259 | Decline lock rolls back the grant charge | PASS |  |
+| 260 | The consumed answer comes before a failed record read | PASS |  |
+| 261 | Consumption recheck isolates the approval record status | PASS |  |
+| 262 | Consumption recheck isolates context expiry inside receipt skew | PASS |  |
+| 263 | Uncovered cap includes a covered approved context | PASS |  |
+| 264 | Reopened covered denial remains one cap unit | PASS |  |
+| 265 | Consumed covered context frees its cap unit | PASS |  |
+| 266 | Signed receipt consumption rechecks approval authority | PASS |  |
+| 267 | Expired tightened uncovered approval cannot be revived | PASS |  |
+| 268 | Uncovered grant lock refusal audits omit rolled-back claims | PASS |  |
+| 269 | S85-invalid covered approval is superseded on page display | PASS |  |
+| 270 | Grant match on consumption repeat replays interleaved outcome | PASS |  |
+| 271 | Decline never carries grant status for revoked grants | PASS |  |
+| 272 | Uncovered decline lock rolls back the grant charge | PASS |  |
+| 273 | Non-state refusals precede record-scoped permission checks | PASS |  |
+| 274 | Stale person approval does not exclude the live grant | PASS |  |
+| 275 | Approval expired refusal carries a plain-words message | PASS |  |
+| 276 | Ended covered denial reopens at cap in the same context | PASS |  |
+| 277 | A cancellation raised at consumption does not name the approver in its audit | PASS |  |
+| 278 | A not-covered approval voided by a setting change is closed with that reason | PASS |  |
+| 279 | The repeat bound sends nothing for an unknown outcome | PASS |  |
+| 280 | Server-issued consumption rechecks the account approver types | PASS |  |
+| 281 | Tightening the pending lifetime does not shorten a decline lock below the approval's expiry | PASS |  |
+| 282 | A request in flight completes under the settings it was verified with | PASS |  |
+| 283 | A covered operation whose account allows no server-issued approver type refuses every request | PASS |  |
+| 284 | A stored approval of a type the account no longer allows is no approval | PASS |  |
+| 285 | A grant does not match where grant is not an allowed type; a cancel does not report a standing approval of a disallowed type | PASS |  |
+| 286 | Tightening the pending lifetime does not break the page of a live approval | PASS |  |
 
-SUMMARY: PASS=216 FAIL=0 NOT AUTOMATED=3 NOT IMPLEMENTED=0
+SUMMARY: PASS=283 FAIL=0 NOT AUTOMATED=3 NOT IMPLEMENTED=0

@@ -10,11 +10,20 @@ tests cover.
 - Tests 6/39 cannot establish every deployment instance; 62/63 retain browser-framing/external-TLS limits. Loopback models the tunnel backend. HTTPS origins require TLS or an overwritten trusted proxy header and add HSTS; public plaintext enforcement belongs to the tunnel.
 - Restart tests cannot establish every power-loss window. Used IDs/counters persist indefinitely. Parsed MCP hides duplicate JSON names. Policy registration is needed after restart. Audit failure cannot audit itself; tail deletion/full rewriting need external anchoring.
 - Authentication is synthetic. The sign-in shell reveals no change. Revocation linearizes at consumption; previously charged work may finish.
+- Values set in record data from the server's own clock at execution
+  (S4): `manage_records`: none; `create_record`: none; `delete_records`: none;
+  `update_by_query`: none; `copy_record_owner`: none; HTTP `PATCH /records`: none.
+  Approval and audit timestamps and identifiers are protocol metadata.
 
 ## Grants
 
 - The grant shapes on the wire are these_records/any_record; anyRecord enables the latter. Fixed IDs are sorted/unique and allow subsets; duplicate entries still count. Missing finite caps disable grants.
 - Fields are escaped JSON Pointer leaves. Objects merge by leaf; empty containers/scalar replacements name only their parent. Arrays/deletion require ordinary approval.
+- The optional distinguishing argument `change_tag` is accepted and hashed in default as
+  well as covered mode (S69(4), tests 122 and 228). It is omitted from system-of-record
+  calls, grant terms and grant matching. Default pages use the same sibling notice as
+  covered pages for retained denied, client-declined and consumed requests of the same
+  principal in the same account.
 - First decisions are immutable; exact authorized retries return their first result only while unexpired/unconsumed. Test 75 takes precedence afterward. Reservations permit concurrent veto; approval, checks, charge, used ID and consumption audit commit together. Failed charges exclude that grant for the attempt.
 - Record/field permissions inherit operation permission; membership is separate. Maker authority is rechecked during consumption. Sign-in return paths are server-stored. Test 76 checks escaping/CSP structurally.
 - Undefined fields fail before any approval exists, following the stronger reading of the requirement even though test 85 mentions an approval page. Definitions whitelist exact leaves per object type, including legacy fixture fields. Legacy requests without objectType use contact definitions; parent definitions never authorize children.
@@ -34,12 +43,14 @@ tests cover.
 - The URL mode elicitation's message is the refusal's plain `message` verbatim, so the approval-page advice and any grant reason both appear where a client shows only that text.
 - Plurals: record counts render "1 record"/"N records" for the limit, used and remaining on the approval, confirmation and grants pages and in the tool result text; the approval-cap message pluralizes "approval request(s)". The grants table's used cell reads "0 of 1 record".
 - Message durations are for people only: the wording is "about N minutes (until HH:MM UTC)", computed from the refusal time plus retry_after, and below one minute it reads "under a minute", so no message or elicitation text contains a digit-plus-seconds count; the numeric retry_after member is unchanged in the refusal object.
+- S91: the sandbox chooses a bound of three elicitations and sends no requestState. It stores the count on the pending record, or on the context for a covered operation.
+- S92: a decline stores client_action on the cancelled record and, for a covered operation, its context; a cancel stores no decision, reads no record state, and leaves pending and approved records unchanged. approval_stands checks only that an approved record exists and has not expired; a later request still checks it against the requested change. The chosen wording is "The client reported a decline" or "The client reported that the request was dismissed".
 
 ## Decided links and outcome pages
 
 - A second, different decision posted to a decided record returns the outcome page with status 403 and lead-in "A decision was already recorded for this change"; an identical retry keeps returning the stored first result with 200 while the record is unexpired and unconsumed, and after consumption the outcome page states the approval was already used. A decided record accepts no new decision at all, even from a session that never displayed it.
-- A request whose client already answered this change's elicitation (an approve inputResponse is present) is read as already having been given the link, so its refusal message also omits "Approval page:"; this keeps the elicitation text byte-equal to the following refusal message (test 92) and matches S59's "do not repeat the link". Clients that never declared URL mode and the HTTP mapping get the link appended to the message.
-- Cancelled records have no page decision to show, so their links use the not-valid page like expired ones; S50's outcome page covers only approved, denied and grant. Grant-decided records keep their outcome page after the retry deletes the pending row and after cleanup, because page_decisions rows and grant-claimed identities are retained.
+- An answered request whose record is still pending, except one carrying cancel, is asked again until the documented bound is reached; the following approval_required refusal includes "Approval page:". The elicitation text equals the refusal message with that appended link sentence removed (test 92). Clients that never declared URL mode and the HTTP mapping also get the link appended to the refusal message.
+- A record cancelled by a decline has an outcome page saying that the client reported a decline, and names no person (S92); cancel does not cancel a record or change its page. Grant-decided records keep their outcome page after the retry deletes the pending row and after cleanup, because page_decisions rows and grant-claimed identities are retained.
 - The outcome page shows only the decision, its time, its current state and a next step (plus the grants link for grants), never the change: S50 forbids presenting the change as open or old values as current, so nothing from the record is rendered and no read-permission distinction arises (S53).
 - Outcome pages describe the state when viewed (S50, test 96). A grant-decided link reads "A standing grant was made from this change on <time>. It has not been used yet." until the shown change itself runs under that grant, then "... This change ran under that grant on <time>." An approval reads "It can be used until <time>" while unused and "It has already been used, on <time>, so it will not run again" afterwards. Use moments come from the consumption audit row (person approvals, keyed by receipt id) and the retained consumed pending row's claims (grants, keyed by the shown change's hash plus the grant id); the shown change's hash is stored in the page decision result to make that lookup possible. A grant charged by other changes but not by the shown change still reads "not used yet", which is what the wording claims.
 
@@ -55,13 +66,16 @@ tests cover.
   VA_PRECONDITIONS=1 (approval contexts, request keys, S67 to S70); they are experimental
   in Draft 0.2 (core Section 12) and off by default.
 - S63 now says only an approval_required refusal carries `change`; the sandbox previously
-  included `change` on every refusal and now includes it only on approval_required. Test 145
-  checks this.
+  included `change` on every refusal and now includes it only on approval_required,
+  subject to read permission for covered operations. An open covered context answering
+  `cancel` omits both `change` and `change_hash` even for a reader (S30(d), test 227).
+  Test 145 checks the other refusal types.
 - A recorded unknown outcome is answered as a result carrying `recorded_outcome.outcome:
   'unknown'` (S14's "a result" plus S77's outcome list); a recorded conflict or
   execution_failed remains a refusal with the same error. Where the outcome was lost
-  after the write was sent, the initial answer is still execution_failed (the existing
-  assertion in test 29) while the recorded outcome is unknown, and the replay says so.
+  after the write was sent, the initial answer and the recorded outcome are unknown
+  (tests 29 and 229), and the replay says so. Later record state cannot decide the
+  outcome; only learning the outcome of that execution can settle it (S80).
   A bare approval_used is never given because used identifiers and outcomes are kept
   indefinitely, beyond the S13/S35 minimum.
 - Test 100's reader clause ("no entry of preconditions has a version or absent member")
@@ -72,8 +86,10 @@ tests cover.
   pending record as `granted` in the transaction that records the grant, in the default
   mode as well as for a covered operation (S50, S70; tests 188, 203). The closed record no
   longer counts toward the pending cap (test 51).
-- A decline response replayed at a consumed change still answers approval_cancelled
-  (S30's veto only restricts); S80's recorded-outcome answer governs plain repeats.
+- A decline or cancel response sent for a consumed change cancels nothing and is answered
+  with the recorded outcome (S30, S80), and it never sends or re-sends a write, also where the
+  system of record would treat a repeat as the same write (Draft 0.3; Draft 0.2 answered
+  approval_cancelled).
 - S35/S50 supersession is one atomic step with the consumption: a person's open record
   for a change is closed as superseded inside the grant charge transaction (grants.charge),
   so a charge that fails and rolls back leaves it pending. Test 142's charge-failure case
@@ -216,6 +232,10 @@ the settings registry. The readings below are the ones a reader needs.
   S13/S35 period (maxLifetime + skew) and the pending lifetime, measured from consumption,
   so an identical retry is still answered and never matches the grant again while the grant
   could still apply. The registry's `retention_floor_seconds` can only raise this floor.
+  This same applied floor is the sandbox's assumed write-completion period for unknown
+  outcomes, in default and covered modes (S69(3), S80, test 230); outcomes and used IDs
+  themselves remain indefinitely. Retained consumed records supply the approval page's
+  notice that an earlier write's outcome is not known.
 - The approver model (S22, S76): `approver_model` selects the source of an approver among
   `permission` (the default: the documented permission model alone, which names every
   approver when it can answer), `named` and `administrators`. S22 is unchanged in every
@@ -257,14 +277,15 @@ the settings registry. The readings below are the ones a reader needs.
 The milestone 2 build and the milestone 3 text were reconciled. These are the readings it
 fixes.
 
-- **S30/S31 lockout.** A denial or a cancellation now locks the change until the record
+- **S30/S31 lockout.** A denial or a cancellation by decline locks the change until the record
   expires or one hour has passed, whichever is sooner. The sandbox stores
   `locked_until = min(expires, decided_at + 3600)`, uses it for `retry_after`, and moves the
   change hash aside once it has passed so a new approval can be requested; the record still
   counts toward the cap until it expires (S27). A covered operation follows the same rule
   (S68(5), S70): the context stores its own `locked_until`, and after one hour the change is
-  answered afresh even though the context (whose expiry is creation plus the pending
-  lifetime in force, S67) has not expired.
+  answered afresh in the same context, which keeps counting until consumption or its
+  expiry (creation plus the pending lifetime in force, S67). A cancel does not reopen
+  or close it and frees no cap place (S30(d)).
 - **S84 tightening.** Lowering `pending_lifetime_seconds` re-expires an existing record that
   is not in a context at the new limit measured from the change (now plus the new lifetime).
   A context expires no later than its creation plus the new lifetime (S67, S84), and every
@@ -306,3 +327,15 @@ fixes.
   an open gap (CONFORMANCE.md), not met by the run.
 - **S89.** It is a disclosure claim about a deployment and has no behaviour to test; the
   coverage table keeps "none yet".
+
+- Draft 0.2 upgrade: when the `client_action` column is added, a cancelled record or
+  context with no stored action has its lock ended at upgrade. Draft 0.2 did not distinguish
+  a decline from a cancel, so NULL supplies no action and is never mapped to `decline`
+  (S30, S92; test 225). Its expiry is unchanged and it keeps counting toward the cap
+  until that expiry (S27, S70). A later request is handled as one whose lock has ended;
+  for a covered operation it reopens the same context. A cancel leaves it untouched
+  (S30(d), test 227).
+- Draft 0.3 request key in step 1 refusals: the sandbox computes the request key before
+  the record-scoped part of step 1, so a covered `permission_denied` carries `request_key`
+  (S67). It carries nothing that depends on record state, and a forbidden record and a
+  missing or redirected one still get identical refusals (S60(c), S78).

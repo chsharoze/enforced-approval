@@ -1,6 +1,6 @@
 import { grantState } from './presentation.mjs';
 import crypto from 'node:crypto';
-import { OP, QUERY, CREATE, mutated } from './core.mjs';
+import { OP, QUERY, CREATE, mutated, RECHECK_CONSUMPTION } from './core.mjs';
 import { hash, object } from './json.mjs';
 import { fields, hasArray, identifiers } from './fields.mjs';
 import { authorize } from './authorize.mjs';
@@ -14,9 +14,11 @@ export class ServerGrants {
   config(c) {return this.core.settings().grantConfig?.[c.account]?.[c.operation];}
   classify(c,resolved,{assumeDefined=false}={}) {
     const a=c.arguments,keys=Object.keys(a);let selectors,count,creating=false;
-    // S69(4): the distinguishing argument of a covered operation is not a selector, a
+    // S69(4): the distinguishing argument is not a selector, a
     // field or a record identifier; it is left out of a grant's terms and of matching.
-    const dta=this.core.settings().preconditions&&!mutated('distinguishing-breaks-grant')?['change_tag']:[];
+    // Reuse distinguishing-breaks-grant; the default-only Off name exercises the same rule.
+    const defaultMode=!this.core.settings().preconditions;
+    const dta=!mutated('distinguishing-breaks-grant')&&!(defaultMode&&mutated('default-tag-blocks-grant'))?['change_tag']:[];
     if(c.operation===OP) {
       if(keys.some(k=>!['objectType','action','records',...dta].includes(k))||typeof a.objectType!=='string'||!['update','create'].includes(a.action)||!Array.isArray(a.records))return;
       if(a.records.some(r=>!object(r)||typeof r.id!=='string'||Object.keys(r).some(k=>!['id','properties'].includes(k))||!object(r.properties)||hasArray(r.properties)))return;
@@ -28,6 +30,7 @@ export class ServerGrants {
       if(keys.some(k=>!['objectType','id','properties',...dta].includes(k))||typeof a.objectType!=='string'||typeof a.id!=='string'||!object(a.properties)||hasArray(a.properties))return;
       selectors={objectType:a.objectType,action:'create'};count=1;creating=true;
     }else return;
+    if(defaultMode&&mutated('default-tag-in-grant-terms')&&Object.hasOwn(a,'change_tag'))selectors.change_tag=a.change_tag;
     const props=a.records?.map(r=>r.properties)??[a.set??a.properties??{}];if(!assumeDefined&&!props.every(v=>this.core.sor.defined(a.objectType,v)))return;
     const names=fields(c),records=identifiers(c,resolved);if(!Number.isSafeInteger(count)||count<0||!names.length)return;
     return {selectors,fields:names,count,records,creating};
@@ -53,7 +56,10 @@ export class ServerGrants {
     this.core.audit('decision',{principal:g.principal,operation:g.operation},{grant_id:g.id,...auditExtra,grant_shape:shape,approver_type:'grant',approver_id:g.granted_by,terms:g,displayed_at,decided_at:this.core.now()},'granted');return this.get(g.id);
   }
   matches(g,change,resolved) {
-    const s=this.classify(change,resolved),settings=this.core.settings();
+    const settings=this.core.settings();
+    // Off: match a grant even when the operation disallows the grant approver type.
+    if (!mutated('grant-match-ignores-approver-type') && !this.core.approverTypeAllowed(settings,change.operation,'grant')) return false;
+    const s=this.classify(change,resolved);
     // Item 3 (S18, S35, S84): the grant-record and grant-second limits are ceilings on
     // every grant, existing ones included. Tightening a ceiling is applied to the grant at
     // once and written down on the grant (tighten below), so an existing grant's effective
@@ -119,25 +125,53 @@ export class ServerGrants {
     return {status:'outside',message:'A record or kind of write in this change is not covered by the newest standing grant under its current scope and maker permissions.'};
   }
   charge(req,p,c) {
-    // S68(6): for a covered operation the records closed at consumption are those of
-    // the context (the same request key), not only those of the change hash.
-    const rows=p.contextToken?this.db.prepare('SELECT * FROM pending WHERE context=? ORDER BY rowid').all(p.contextToken):this.db.prepare('SELECT * FROM pending WHERE hash=? ORDER BY rowid').all(p.change_hash);
-    const consumed=rows.find(x=>x.status==='consumed');
-    if(consumed&&!mutated('grant-double-execution')) {
-      // A concurrent identical request already consumed this change; the repeat is
-      // answered with the recorded outcome, or with an unknown outcome while the first
-      // execution is still in progress (S80).
-      throw Object.assign(Error('recorded'),{recorded:this.core.outcomeByHash(p.change_hash)??{outcome:'unknown',at:this.core.now()}});
+    let ctx=p.covered?this.core.pending.contextFor(p.request_key):undefined;
+    if(ctx&&(ctx.expires<=this.core.now()||ctx.status==='consumed'))ctx=undefined;
+    const rows=ctx?this.db.prepare('SELECT * FROM pending WHERE context=? ORDER BY rowid').all(ctx.token):this.db.prepare('SELECT * FROM pending WHERE hash=? ORDER BY rowid').all(p.change_hash);
+    // S30/S68(5): only a live lock prevents charge, never a historical row.
+    const forcedLock=mutated('grant-charge-historical-lock')?rows.find(x=>['denied','cancelled'].includes(x.status)):undefined;
+    // Off: charge through a running denial or decline lock.
+    this.core.pending.connectionResponse(req,{covered:p.covered,context:ctx,record:rows.at(-1),
+      request_key:p.request_key,change_hash:p.change_hash,forcedLock,omitLockedAction:mutated('grant-charge-cancel-omits-action'),
+      ignoreRunningLock:mutated('grant-charge-ignores-running-lock')});
+    const settings=this.core.settings();
+    const personDecided=rows.some(row=>{
+      if (row.status!=='approved'||row.hash!==p.change_hash) return false;
+      const claims=JSON.parse(row.claims??'{}');
+      return claims.approver?.type==='person'&&this.core.approverTypeAllowed(settings,req.operation,'person')&&
+        !this.core.pending.lapsed(claims)&&this.core.pending.approvalBinds(claims);
+    });
+    if (personDecided) {
+      if (mutated('person-decision-excludes-grant')) throw Object.assign(Error('person decided first'),{code:'server_grant_unavailable'});
+      throw RECHECK_CONSUMPTION;
     }
-    const sticky=rows.find(x=>['denied','cancelled'].includes(x.status));
-    if(sticky)throw Object.assign(Error(sticky.status),{code:'approval_'+sticky.status,details:{retry_after:Math.max(0,sticky.expires-this.core.now())}});
-    if(rows.some(x=>x.status==='approved'&&JSON.parse(x.claims??'{}').approver?.type==='person'))throw Object.assign(Error('person decided first'),{code:'server_grant_unavailable'});
     const g=this.get(c.grant.id);if(!g||!this.matches(g,p.change,p.records))throw Object.assign(Error('grant no longer matches'),{code:'server_grant_unavailable'});
+    const now=this.core.now();
+    if(p.covered&&!ctx) {
+      ctx={token:crypto.randomBytes(24).toString('hex'),request_key:p.request_key,principal:req.principal,created:now,expires:now+settings.pendingLifetime,status:'open'};
+      this.db.prepare('INSERT INTO contexts(token,request_key,principal,created,expires,status) VALUES(?,?,?,?,?,?)').run(ctx.token,ctx.request_key,ctx.principal,ctx.created,ctx.expires,ctx.status);
+    }
+    if(ctx) {
+      p.contextToken=ctx.token;
+      if(['denied','cancelled'].includes(ctx.status))this.core.pending.reopenEnded(ctx);
+    }
+    if (!p.covered) {
+      // The lock check passed. Keep ended denials and cancellations as cap history,
+      // and release their hash only when the charge can consume the change.
+      for (const row of rows) if (['denied','cancelled'].includes(row.status)) this.core.pending.releaseEndedLock(row);
+    }
+    c.iat=now;c.exp=Math.min(ctx?.expires??Infinity,now+settings.maxLifetime);
+    c.grant={id:g.id,shape:g.shape,max_records:g.max_records,expires:g.expires};
     // S35/S50: close every other pending or approved record for the same change hash in
     // this same atomic step as the charge and the consumption; if the unit rolls back,
     // they are still open. Superseding moves the hash aside so the consuming record can
     // own it.
-    for (const x of rows) if(x.id!==c.jti&&['pending','approved'].includes(x.status)) mutated('supersede-deletes-record')?this.db.prepare('DELETE FROM pending WHERE id=?').run(x.id):this.core.pending.supersede(x.id);
+    for (const x of rows) {
+      if (x.id===c.jti || !['pending','approved'].includes(x.status)) continue;
+      if (this.core.pending.supersedeDisallowedApproval(x,req.operation,settings)) continue;
+      if (mutated('supersede-deletes-record')) this.db.prepare('DELETE FROM pending WHERE id=?').run(x.id);
+      else this.core.pending.supersede(x.id);
+    }
     const own=rows.find(x=>x.id===c.jti);
     if(own)this.db.prepare('DELETE FROM pending WHERE id=?').run(own.id);
     this.db.prepare("INSERT INTO pending(id,hash,principal,expires,status,json,claims,context) VALUES(?,?,?,?,'approved',?,?,?)").run(c.jti,p.change_hash,req.principal,Math.max(this.core.now()+this.core.settings().pendingLifetime,g.expires),JSON.stringify({change:p.change,current:p.current,records:p.records??null}),JSON.stringify(c),p.contextToken??null);

@@ -8,10 +8,13 @@ This is a draft specification for servers that write to a system of record on be
 The server refuses a guarded write unless a person, a grant or a policy approved that exact change.
 The check runs on the server, so it holds even when the client does not ask anyone.
 The release has the specification, conformance tests, test vectors and a sandbox server.
-Draft 0.2, dated 2026-11-26. Author: Sharoze Iftikhar.
+Draft 0.3, dated 2026-12-07. Author: Sharoze Iftikhar.
 
-Draft 0.2 replaces Draft 0.1. In Draft 0.1 a refusal could disclose record state to the agent. See
-`SECURITY.md` and the "Changes from Draft 0.1" section of `core.md`.
+Draft 0.3 replaces Draft 0.2. Draft 0.2 stays published as it was released. Draft 0.3 changes how the
+server-issued profile works with clients on MCP, and consumption now checks the state of the approval
+again inside its transaction. It changes no change hash, adds no error value and removes no member.
+`SECURITY.md` lists defects of the Draft 0.2 sandbox that Draft 0.3 corrects. See also the "Changes
+from Draft 0.2" section of `core.md`.
 
 > **The sandbox is a test harness, not a product.** Its sign-in accepts a typed test name, its data is
 > synthetic and its key is public test material. Do not put it in front of a real system or real data.
@@ -74,15 +77,21 @@ The signed-receipts profile is experimental and included for comment. In it, an 
 the organization signs a receipt that the client carries on the request. No client tested so far can
 carry a receipt, so it has been exercised only by the sandbox's conformance tests.
 
+Enforced Approval is enforced by the server that executes the write: the MCP server or the API
+behind it. A gateway or proxy in front of that server can add its own checks but cannot stand in for
+this one, because the check needs the exact change, the server's own approval records and the atomic
+consumption at the write.
+
 ## Status
 
 | Part | Specified | Implemented | Tested, and by what |
 |---|---|---|---|
 | Change hash (`v` 2) | Yes | One public implementation: the sandbox's | 14 test vectors, generated and checked by the sandbox. The independent second implementation recorded for Draft 0.1 has not been repeated for `v` 2 |
-| Server-issued approval, operations that are not covered | Yes | One sandbox server | Conformance tests 1 to 146: 143 pass, 3 not automated, 0 fail, 0 not implemented, all against a single server instance. Conformance tests 190 to 199 also pass. The Draft 0.2 sandbox has not been run live in a client; the Draft 0.1 sandbox was, in two clients of one client family |
+| Server-issued approval, operations that are not covered | Yes | One sandbox server | Tests 1 to 286 of the sandbox's run: 283 pass, 3 not automated (2 need several server instances, 1 a real browser), 0 fail, 0 not implemented, all against a single server instance. These are conformance tests 1 to 146, 190 to 199 and 220 to 286, and the sandbox's own tests 147 to 189 and 200 to 219. Six end-to-end suites also pass. The final Draft 0.3 sandbox has not been run live in a client (see the next row); the Draft 0.1 sandbox was, in two clients of one client family |
 | Covered operations (experimental) | Yes | Same sandbox | The conformance tests that exercise covered operations pass, run with covered operations turned on. See Section 12 of `core.md` |
 | Settings registry and deployment record (S81 to S89), S90 | Yes | Same sandbox | Conformance tests 190 to 199 pass. The `partial` outcome is covered by conformance test 47 |
 | Grants and approval pages | Yes | Same sandbox | The conformance tests that exercise grants and approval pages pass. Not run live under Draft 0.2 |
+| Draft 0.3 changes (see "Changes from Draft 0.2" in `core.md`) | Yes | Same sandbox | Conformance tests 220 to 286 pass. The client-facing changes were exercised on one MCP client during development, on an earlier state of the draft, and were not run again on the final text |
 | HTTP mapping | Yes | Same sandbox | Conformance tests 10, 20 and 31 pass over the in-process mapping and over loopback on one machine, never from an independent client |
 | Signed receipts (experimental) | Yes | Same sandbox | Conformance tests 8 to 39 pass on one machine, never from an independent client |
 
@@ -100,7 +109,11 @@ several server instances (S13) has not been tested.
 The author maintains additional internal test suites.
 
 What is NOT done:
-- No live run of the Draft 0.2 sandbox in any client.
+- No live run of the final Draft 0.3 text in any client. The client-facing changes of Draft 0.3
+  (bounded URL elicitation, the approval link in every `approval_required` message, `client_action`
+  and `approval_stands`, and a client `cancel` that is no longer a decision) were exercised on one MCP
+  client during development, on an earlier state of the draft. They were not run again on the final
+  text.
 - No independent server implementation.
 - No human security review.
 - No test with more than one server instance sharing a store.
@@ -114,7 +127,7 @@ What is NOT done:
 | `profile-server-issued.md` | Server-issued approval profile |
 | `profile-signed-receipts.md` | Signed receipts profile (experimental) |
 | `CONFORMANCE.md` | Conformance tests, numbered, each citing its requirement |
-| `NOTES.md` | Informative notes: migration, limits, client observations |
+| `NOTES.md` | Informative notes: migration, limits, client observations, notes for the next draft |
 | `vectors/` | Test vectors and the script that generates them |
 | `sandbox/` | Sandbox server and its test suites |
 
@@ -140,11 +153,12 @@ The observations that motivated this work are described in a separate paper.
 Open an issue in this repository. Say which document and which requirement or test number you mean.
 
 ## How to cite
-Sharoze Iftikhar. Enforced Approval: Server-side approval of exact agent actions. Draft 0.2, 2026.
+Sharoze Iftikhar. Enforced Approval: Server-side approval of exact agent actions. Draft 0.3, 2026.
 Zenodo. https://doi.org/10.5281/zenodo.24379987
 
-That DOI always points to the latest archived version. Draft 0.2 is
-https://doi.org/10.5281/zenodo.24570637 and Draft 0.1 is
+That DOI always points to the latest archived version.
+
+Draft 0.2 is https://doi.org/10.5281/zenodo.24570637 and Draft 0.1 is
 https://doi.org/10.5281/zenodo.24379988. See also `CITATION.cff`.
 
 ## Licence

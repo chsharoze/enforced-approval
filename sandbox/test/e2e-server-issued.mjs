@@ -57,16 +57,16 @@ try {
   mode = 'accept-only';
   const a = await call('manage_records', args('user-EXAMPLE-7'));
   check('accept without visiting the page: no write', (await read()).version === v0, JSON.stringify(a).slice(0, 200));
-  check('a URL mode elicitation was sent', seen[0]?.mode === 'url' && seen[0]?.url?.startsWith(BASE + '/approve/'), JSON.stringify(seen[0]));
+  check('accept-only retries meet the URL elicitation bound', seen.length === 3 && seen.every(s => s.mode === 'url' && s.url?.startsWith(BASE + '/approve/')), JSON.stringify(seen));
   mode = 'approve';
-  const b = await call('manage_records', args('user-EXAMPLE-7'));
+  const b = await call('manage_records', args('user-EXAMPLE-8'));
   const r1 = await read();
-  check('approve on the page, retry runs', !b.isError && r1.version === v0 + 1 && (r1.properties ?? r1).owner === 'user-EXAMPLE-7', JSON.stringify(b).slice(0, 300) + JSON.stringify(r1));
+  check('approve on the page, retry runs', !b.isError && r1.version === v0 + 1 && (r1.properties ?? r1).owner === 'user-EXAMPLE-8', JSON.stringify(b).slice(0, 300) + JSON.stringify(r1));
   const info = seen.at(-1)?.pageInfo;
   check('page asks for sign-in first', /sign-in/i.test(info?.signinPage ?? ''));
-  check('page shows old and new values', /user-EXAMPLE-3/.test(info?.page ?? '') && /user-EXAMPLE-7/.test(info?.page ?? ''), (info?.page ?? '').slice(0, 200));
+  check('page shows old and new values', /user-EXAMPLE-3/.test(info?.page ?? '') && /user-EXAMPLE-8/.test(info?.page ?? ''), (info?.page ?? '').slice(0, 200));
   mode = 'accept-only';
-  await call('manage_records', args('user-EXAMPLE-7'));
+  await call('manage_records', args('user-EXAMPLE-8'));
   check('same change again needs a new approval', (await read()).version === v0 + 1);
   mode = 'deny';
   const d = await call('manage_records', args('user-EXAMPLE-9'));
@@ -77,10 +77,10 @@ try {
   check('page text differs for approve and deny', /Denied/.test(denyText) && !!approveText && approveText !== denyText, denyText.slice(0, 120));
   mode = 'approve-then-decline';
   const e = await call('manage_records', args('user-EXAMPLE-11'));
-  check('approve on the page then decline in the client: no write', (await read()).version === v0 + 1 && ref(e)?.error === 'approval_cancelled', JSON.stringify(ref(e) ?? e).slice(0, 240));
+  check('approve on the page then decline in the client: no write and client_action is decline', (await read()).version === v0 + 1 && ref(e)?.error === 'approval_cancelled' && ref(e)?.client_action === 'decline', JSON.stringify(ref(e) ?? e).slice(0, 240));
   mode = 'accept-only';
   const g = await call('manage_records', args('user-EXAMPLE-11'));
-  check('the declined approval stays cancelled: no write and no new link', (await read()).version === v0 + 1 && ref(g)?.error === 'approval_cancelled' && !ref(g)?.approval_url, JSON.stringify(ref(g) ?? g).slice(0, 200));
+  check('the declined approval stays cancelled with its stored action: no write and no new link', (await read()).version === v0 + 1 && ref(g)?.error === 'approval_cancelled' && ref(g)?.client_action === 'decline' && !ref(g)?.approval_url, JSON.stringify(ref(g) ?? g).slice(0, 200));
   const d2 = await call('manage_records', args('user-EXAMPLE-9'));
   check('the denial is still in force afterwards', ref(d2)?.error === 'approval_denied' && !ref(d2)?.approval_url, JSON.stringify(ref(d2) ?? d2).slice(0, 200));
   mode='grant';const beforeGrant=count(),promptsBefore=seen.length;
@@ -179,12 +179,12 @@ try {
   const doneG=await approveInBrowser(linkG,'grant','any_record');
   const pageG=await(await fetch(linkG,{headers:{cookie:doneG.cookie}})).text();
   check('a grant-decided link shows its outcome page with the grants link',/<title>Grant created \| Approval sandbox<\/title>/.test(pageG)&&/A standing grant was made from this change on/.test(pageG)&&/\/grants/.test(pageG)&&!/name="decision"/.test(pageG),pageG.slice(0,200));
-  // S59: with an elicitation the message says to open the approval page and never carries
-  // the link; without one (the HTTP mapping) the message includes the link itself.
+  // S59: an elicitation carries the link only in its URL member; every refusal carries
+  // the link in its message, including one that follows elicitations.
   const withPrompt=await call('manage_records',otherArgs13('s13-message',{notes:'uncovered'}));
   const afterPrompt=seen.at(-1);
   check('the elicitation message says to open the approval page and carries no link',afterPrompt?.mode==='url'&&afterPrompt.message.includes('Open the approval page')&&!afterPrompt.message.includes('/approve/')&&!afterPrompt.message.includes('Approval page: '),String(afterPrompt?.message));
-  check('a refusal that followed an elicitation does not repeat the link',ref(withPrompt)?.message===afterPrompt?.message,String(ref(withPrompt)?.message));
+  check('a refusal that followed elicitations appends the link to the elicitation message',ref(withPrompt)?.message===afterPrompt?.message+' Approval page: '+ref(withPrompt)?.approval_url,String(ref(withPrompt)?.message));
   const httpRefusal=await fetch(BASE+'/records',{method:'PATCH',headers:{authorization:'Bearer '+PATH_TOKEN},body:JSON.stringify(otherArgs13('s13-http',{notes:'uncovered'}))});
   const httpJson=JSON.parse(await httpRefusal.text());
   check('the HTTP mapping puts the approval link in the message itself',httpRefusal.status===403&&httpJson.approval?.error==='approval_required'&&httpJson.approval.message.includes('Approval page: '+httpJson.approval.approval_url),JSON.stringify(httpJson.approval).slice(0,240));
@@ -193,7 +193,11 @@ try {
   const unknown13=await fetch(BASE+'/approve/'+'2'.repeat(48),{headers:{cookie:doneA.cookie}});
   const unknown13Text=await unknown13.text();
   configureSettings({pendingLifetime:1});
-  const linkE=ref(await call('manage_records',otherArgs13('s13-expired',{notes:'uncovered'})))?.approval_url;
+  // With a one-second pending lifetime the accept-only client can cross the expiry while it
+  // answers the S91 elicitations, and then ends without a refusal. Every elicitation and the
+  // refusal carry the same link (S91), so the link is taken from whichever arrived.
+  const seenBeforeE=seen.length;
+  const linkE=ref(await call('manage_records',otherArgs13('s13-expired',{notes:'uncovered'})).catch(()=>undefined))?.approval_url ?? seen[seenBeforeE]?.url;
   await new Promise(r=>setTimeout(r,1300));
   const expired13=await fetch(linkE,{headers:{cookie:doneA.cookie}});
   const expired13Body=await expired13.text();

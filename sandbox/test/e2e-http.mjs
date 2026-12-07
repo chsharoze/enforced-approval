@@ -68,17 +68,17 @@ async function serverIssued() {
     f.client.setRequestHandler('elicitation/create',async req=>{const item={...req.params};seen.push(item);if(mode!=='accept-only')item.pageInfo=await browser(f,req.params.url,mode);return {action:'accept'};});
     await f.connect();check('HTTP negotiated 2026-07-28',f.client.getNegotiatedProtocolVersion()==='2026-07-28');
     const call=owner=>f.client.callTool({name:'manage_records',arguments:args(owner),_meta:{'test/marker':'full metadata'}});
-    const first=await call('user-EXAMPLE-7');check('accept without visiting: no write',f.count()===0 && first.isError);
+    const first=await call('user-EXAMPLE-7'),firstRefusal=first?._meta?.['org.enforcedapproval/refusal'];check('accept without visiting: the bound is reached, the refusal carries its link, and nothing writes',f.count()===0 && first.isError && seen.length===3 && seen.every(e=>!e.message.includes(e.url)) && firstRefusal?.error==='approval_required' && firstRefusal.message.includes('Approval page: '+firstRefusal.approval_url));
     check('URL elicitation uses the same origin',seen[0]?.mode==='url' && seen[0]?.url?.startsWith(f.base+'/approve/'));
-    mode='approve';const approved=await call('user-EXAMPLE-7');
+    mode='approve';const approved=await call('user-EXAMPLE-8');
     check('approve on the page: exactly one write',!approved.isError && f.count()===1);
     const info=seen.at(-1)?.pageInfo;
     check('approval page asks for sign-in',/sign-in/i.test(info?.signinPage??''));
-    check('approval page shows old and new values',/user-EXAMPLE-3/.test(info?.page??'') && /user-EXAMPLE-7/.test(info?.page??''));
+    check('approval page shows old and new values',/user-EXAMPLE-3/.test(info?.page??'') && /user-EXAMPLE-8/.test(info?.page??''));
     check('approval POST succeeds',info?.status===200);
     // Draft 0.2 (S80): an identical request after consumption is answered with the
     // recorded outcome and does not execute; no new approval is opened.
-    const seenCount=seen.length;mode='accept-only';const repeat=await call('user-EXAMPLE-7');
+    const seenCount=seen.length;mode='accept-only';const repeat=await call('user-EXAMPLE-8');
     const repeatOutcome=(()=>{try{return JSON.parse(repeat.content?.find(c=>c.type==='text')?.text??'{}').recorded_outcome;}catch{return undefined;}})();
     check('an identical request after consumption is answered with the recorded outcome and does not execute (S80)',f.count()===1 && seen.length===seenCount && repeat.isError!==true && repeatOutcome?.outcome==='success' && repeatOutcome?.sent_now===false,JSON.stringify(repeat).slice(0,200));
     mode='deny';const denied=await call('user-EXAMPLE-9');check('deny: no write',f.count()===1 && denied.isError && seen.at(-1)?.pageInfo?.status===200);

@@ -59,11 +59,17 @@ export function approvalPage(d,csrf) {
   // S69(3) (cold read, finding 11): a consumed earlier request is described by the
   // outcome recorded for its write. "Already ran" is said only of a recorded success;
   // where the outcome is not known the page says so.
-  const SIBLING_WORDS={denied:'was denied',cancelled:'was declined in the client',consumed:'already ran'};
+  const SIBLING_WORDS={denied:'was denied',consumed:'already ran'};
   const siblingWords=s=>{
     const on=s.at?` on ${readableTime(s.at)}`:'';
+    if(s.status==='cancelled') {
+      // Off: describe every cancellation as a client decline.
+      const words=s.client_action==='decline'||mutated('sibling-notice-always-says-declined')?'was declined in the client':s.client_action==='cancel'?'was dismissed in the client':'was cancelled';
+      const date=s.at===undefined?'':` on <time datetime="${new Date(s.at*1000).toISOString()}">${escape(readableTime(s.at))}</time>`;
+      return `${words}${date}.`;
+    }
     if(s.status!=='consumed'||s.outcome===undefined||s.outcome==='success')return `${SIBLING_WORDS[s.status]??s.status}${on}.`;
-    if(s.outcome==='unknown')return `was approved and its write was sent${on}, but the outcome of that earlier write is not known. It may or may not have taken effect.`;
+    if(s.outcome==='unknown')return !d.covered&&mutated('default-unknown-page-silent')?`was approved${on}.`:`was approved and its write was sent${on}, but the outcome of that earlier write is not known. It may or may not have taken effect.`;
     if(s.outcome==='in_progress')return 'was approved and its write is still being carried out.';
     if(s.outcome==='conflict')return `was approved${on}, but its write was not made because it no longer fitted the records.`;
     if(s.outcome==='misdirected')return `was approved and its write took effect${on}, but on a record other than the one it named.`;
@@ -91,16 +97,24 @@ export function resolutionPage(d) {
 }
 // S50/S58: the outcome page for a decided link describes the state when
 // viewed. It never shows the change as open, old values, or a decision or grant form.
-export const outcomeTitle=o=>o.kind==='approve'?'Change approved':o.kind==='deny'?'Change denied':o.kind==='cancelled'?'Request declined':o.kind==='superseded'?'Change already run':o.kind==='lapsed'?'Approval expired':'Grant created';
+const cancelledTitle=o=>o.client_action==='decline'&&mutated('decline-shown-as-denial')?'Change denied':o.client_action==='cancel'?'Request dismissed':o.client_action==='decline'||mutated('legacy-page-reports-decline')?'Request declined':'Request cancelled';
+export const outcomeTitle=o=>o.kind==='approve'?'Change approved':o.kind==='deny'?'Change denied':o.kind==='cancelled'?cancelledTitle(o):o.kind==='superseded'?'Change already run':o.kind==='settings_changed'?'Approval superseded':o.kind==='lapsed'?'Approval expired':'Grant created';
 export function outcomePage(o,alreadyRecorded=false) {
   const lead=alreadyRecorded?'<p>A decision was already recorded for this change. The first decision stands.</p>':'';
   // S67/S50 (cold read, finding 8): an approval that expired unused inside its context.
   // The page describes the state when viewed and offers no decision; the next request
   // creates the context's new pending record.
   if (o.kind==='lapsed') return `<h1>Approval expired</h1><p>This change was approved on ${when(o.at)}. The approval was not used before it expired on ${when(o.until)}, so the change did not run under it.</p><p><strong>What to do next:</strong> If the change is still needed, ask the assistant to send the request again. This page will then show it for a new decision.</p>`;
+  if (o.kind==='settings_changed') return '<h1>Approval superseded</h1><p>A setting changed after this approval, so the approval was not used.</p><p><strong>What to do next:</strong> If the change is still needed, ask the assistant to send the request again and follow the approval link for a new decision.</p>';
   if (o.kind==='superseded') return `<h1>Change already run</h1>${lead}<p>This change already ran under another approval, so this link can no longer be decided.</p><p><strong>What to do next:</strong> Nothing more is needed here. The change has already run.</p>`;
-  // S70: a context cancelled from the connection says so, in different words from a denial.
-  if (o.kind==='cancelled') return `<h1>Request declined</h1>${lead}<p>The request was declined in the client, so the change did not run and its approval was cancelled.</p><p><strong>What to do next:</strong> Nothing more is needed here. The change will not run.</p>`;
+  // S92: a connection cancellation names no person and distinguishes decline from
+  // dismissal. Off: decline-shown-as-denial presents a decline as a person's denial.
+  if (o.kind==='cancelled') {
+    const denied=o.client_action==='decline'&&mutated('decline-shown-as-denial');
+    const title=cancelledTitle(o);
+    const text=denied?'A person denied this change on the approval page':o.client_action==='cancel'?'The client reported that the request was dismissed':o.client_action==='decline'||mutated('legacy-page-reports-decline')?'The client reported a decline':'This request was cancelled before the server recorded which client action was sent';
+    return `<h1>${title}</h1>${lead}<p>${text}, so the change did not run and its approval was cancelled.</p><p><strong>What to do next:</strong> Nothing more is needed here. The change will not run.</p>`;
+  }
   if (o.kind==='approve') return `<h1>Change approved</h1>${lead}<p>This change was approved on ${when(o.at)}. ${o.used?(o.usedAt!==undefined?`It has already been used, on ${when(o.usedAt)}, so it will not run again.`:'It has already been used, so it will not run again.'):`It can be used until ${when(o.until)}.`}</p><p><strong>What to do next:</strong> ${o.used?'Nothing more is needed here. The change has already run.':'Go back to the assistant and continue there.'}</p>`;
   if (o.kind==='deny') return `<h1>Change denied</h1>${lead}<p>This change was denied on ${when(o.at)}. It will not run.</p><p><strong>What to do next:</strong> Nothing else is needed here. The change will not run.</p>`;
   return `<h1>Grant created</h1>${lead}<p>A standing grant was made from this change on ${when(o.at)}. ${o.usedAt===undefined?'It has not been used yet.':`This change ran under that grant on ${when(o.usedAt)}.`}</p><p><strong>What to do next:</strong> You can list or revoke standing grants on <a href="/grants">the grants page</a>.</p>`;

@@ -294,12 +294,13 @@ export function cases({helpers:{setup,req,ask,browser},args,call,A,P,admin,sdk})
       f.sor.recordPermission(A,P,'forbidden-record',true,false);
       f.sor.seed(A,'rec-EXAMPLE-h7-source',{owner:'source-owner-h7'});
       const copy=target=>f.req({objectType:'contact',source:'rec-EXAMPLE-h7-source',target},{operation:COPY});
+      const scopedDenied=r=>({ok:false,approval:{error:'permission_denied',request_key:f.core.requestKey({v:2,audience:f.core.settings().audience,account:r.account,principal:r.principal,operation:r.operation,arguments:r.args})}});
       const forbidden=call(f,copy('forbidden-record')),missing=call(f,copy('rec-EXAMPLE-h7-missing'));
-      assert.deepEqual(forbidden,denied,'a target outside the scope is refused at step 1');
-      assert.deepEqual(missing,denied,'a missing target gets the same step 1 refusal');
+      assert.deepEqual(forbidden,scopedDenied(copy('forbidden-record')),'a target outside the scope is refused at step 1, with its computed request key (S67)');
+      assert.deepEqual(missing,scopedDenied(copy('rec-EXAMPLE-h7-missing')),'a missing target gets the same step 1 refusal apart from its request-derived key (S60(c), S67)');
       // S78 with S60(c): a target that resolves to another record is treated as missing.
       f.sor.seed(A,'rec-EXAMPLE-h7-to',{owner:'x'});f.sor.recordPermission(A,P,'rec-EXAMPLE-h7-from',true,true);f.sor.merge(A,'rec-EXAMPLE-h7-from','rec-EXAMPLE-h7-to');
-      assert.deepEqual(call(f,copy('rec-EXAMPLE-h7-from')),denied);
+      assert.deepEqual(call(f,copy('rec-EXAMPLE-h7-from')),scopedDenied(copy('rec-EXAMPLE-h7-from')));
       assert.equal(pending(f,'1=1'),0,'no approval record was created');
       assert.equal(f.core.db.prepare('SELECT count(*) n FROM contexts').get().n,0,'and no context');
       assert.equal(call(f,copy('rec-EXAMPLE-42')).approval.error,'approval_required','a target inside the scope reaches the approval flow');
