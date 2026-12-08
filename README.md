@@ -149,6 +149,10 @@ These commands are available as npm scripts. See `sandbox/README.md` for setting
 
 The observations that motivated this work are described in a separate paper.
 
+[Agent-Ready Inbound](https://agentreadyinbound.com) is a framework by the same author that uses Enforced Approval
+at its fifth level, Accountable, where a person confirms every commitment an assistant makes for a buyer.
+Its specification is at https://doi.org/10.5281/zenodo.24973891.
+
 ## Feedback
 Open an issue in this repository. Say which document and which requirement or test number you mean.
 
