@@ -172,7 +172,8 @@ Zenodo. https://doi.org/10.5281/zenodo.24379987
 
 That DOI always points to the latest archived version.
 
-Draft 0.3 is https://doi.org/10.5281/zenodo.24947567, Draft 0.2 is
+Draft 0.4 is https://doi.org/10.5281/zenodo.25789099, Draft 0.3 is
+https://doi.org/10.5281/zenodo.24947567, Draft 0.2 is
 https://doi.org/10.5281/zenodo.24570637 and Draft 0.1 is
 https://doi.org/10.5281/zenodo.24379988. See also `CITATION.cff`.
 
