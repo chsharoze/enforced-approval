@@ -43,7 +43,13 @@ arguments and the server. SEP-2848 (open) proposes asynchronous approval of tool
 finality for agent actions (`draft-das-ai-agent-cyberattack-effect-finality-00`), binds a single-use
 execution handle to the exact bytes that are committed, for actions in general. A 2026 paper
 (arXiv:2609.21081) shows attacks on approval flows in which what a person approved and what ran
-differ. These states are as of 2026-11-23.
+differ. HARP binds a hashed canonical action artifact to a signed human decision that carries an
+expiry, and its enforcer keeps a replay cache. `draft-schrock-ep-authorization-receipts` binds a
+human approval, signed by an approver-held key, to one canonical action, and replay prevention
+relies on an online atomic consumption store at the executor. The AuthZEN Access Request and
+Approval Profile lets a policy enforcement point submit an access request after a requestable
+denial, and access is granted only after an approved result is re-evaluated. These states are as of
+2026-11-23, and those of the last three as of 2026-12-30.
 
 What this specification adds is a general profile, enforced by the server that executes the write,
 for MCP tool calls and HTTP writes. It combines three things: an approval bound to the exact change,
