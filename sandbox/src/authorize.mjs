@@ -13,11 +13,10 @@
 // of Section 6 of the core); an answer to one is not an answer to another." Each purpose
 // below is one of those answers. S76 also: "a principal or person the model has not
 // affirmed MUST be treated as not permitted", so every dimension fails closed.
-import { copySource, fields, identifiers, leaves } from './fields.mjs';
-import { actionFor } from './core.mjs';
+import { actionFor, checked, copySource, fields, identifiers, leaves, toolOf } from './fields.mjs';
 const mutated = name => process.env.VA_MUTATE === name;
 const unique = values => [...new Set(values)];
-const isQuery = operation => /:update_by_query$/.test(operation ?? '');
+const isQuery = operation => toolOf(operation) === 'query';
 
 // S78: "MUST compare, on every read of record state ... the identifier returned with the
 // identifier named, both in a canonical form it documents that does not depend on record
@@ -28,6 +27,8 @@ const isQuery = operation => /:update_by_query$/.test(operation ?? '');
 // true it is another record, which the caller may use only for a subject that
 // authorize() says may read `resolved`.
 export function resolveIdentifier(sor, account, id) {
+  // A create that names no identifier, which the system of record assigns, names no record.
+  if (id === undefined && sor.assignIds) return { named: id, resolved: id, exists: false, redirected: false, present: false, record: undefined };
   const record = sor.get(account, id);
   const redirected = !!record && record.id !== id;
   return { named: id, resolved: record ? record.id : id, exists: !!record, redirected, present: !!record && !redirected, record };
@@ -39,13 +40,13 @@ function readScope(change, request) {
   const copied = request.copies ?? (copy ? [{ record: copy.record, fields: copy.fields }] : []);
   const names = unique([...fields(change), ...leaves(args.filter ?? {}), ...copied.flatMap(c => c.fields)]);
   const records = unique([...identifiers(change, request.records), ...copied.map(c => c.record)]);
-  const entries = Array.isArray(args.records) ? args.records : [{ properties: args.set ?? args.properties ?? (copy ? { owner: null } : {}) }];
+  const entries = checked(change);
   // S62: "Where the `version` kind is used, the answer depends on every field of the
   // record, so S60(a) holds only for a principal that may read the whole record." The
   // same holds wherever a request sets no field on a record (a delete, `properties: {}`):
   // the answer then depends on the record itself, and an empty set of written leaves
   // never makes a principal a reader (S60(a), S62).
-  const whole = !mutated('empty-leaves-make-a-reader') && (actionFor(change.operation, args) === 'delete' || entries.some(e => !leaves(e?.properties ?? {}).length));
+  const whole = !mutated('empty-leaves-make-a-reader') && (actionFor(change.operation, args) === 'delete' || !entries.length || entries.some(e => !leaves(e?.properties ?? {}).length));
   return { names, records, whole, domain: isQuery(change.operation) };
 }
 function mayRead(sor, account, id, operation, { names = [], records = [], whole = false, domain = false }) {
@@ -110,7 +111,7 @@ export function authorize(sor, subject, request, purpose, stateAccess) {
     const action = actionFor(operation, args);
     const kinds = mutated('record-scope-refuses-create') ? ['create', 'update', 'delete'] : ['update', 'delete'];
     if (!kinds.includes(action)) return allow();
-    const named = (args.records ?? (args.id ? [{ id: args.id }] : request.coveredScope && copy ? [{ id: copy.target, properties: { owner: null } }] : [])).filter(e => typeof e?.id === 'string');
+    const named = (copy && !request.coveredScope ? [] : checked(change)).filter(e => typeof e?.id === 'string');
     if (!named.length) return allow();
     // S60(c): "Where the write permission is scoped by record and the operation needs the
     // named record to exist (an update, a delete, an association), a missing record MUST

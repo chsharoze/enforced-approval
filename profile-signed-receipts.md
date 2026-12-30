@@ -3,7 +3,7 @@
 **EXPERIMENTAL.** No client tested as of 2026-11-19 can carry a receipt on a tool call, so this profile
 has been exercised in-process only.
 
-Part of Draft 0.3, 2026-12-07. Author: Sharoze Iftikhar. Normative for a server that claims it. It extends the core document (`core.md`),
+Part of Draft 0.4, 2026-12-30. Author: Sharoze Iftikhar. Normative for a server that claims it. It extends the core document (`core.md`),
 whose terms, change hash, verification steps, refusals and requirements apply here unchanged.
 
 ## 1. What this profile is
@@ -29,7 +29,7 @@ the issuer's public key, but it proves only what the issuer says.
 **Refusal members.** For `approval_required`, the refusal also has `issuers`: the identifiers of the
 issuers registered for this operation. (The `current` and `records` refusal members are withdrawn in Draft 0.2; see S66.)
 
-- S66. A covered operation (S67) cannot be approved through an organization's issuer. For such an operation the server MUST NOT list `issuers`, whatever the principal may read, and MUST refuse a receipt presented for it with `approver_not_authorized`, whatever the number of receipts presented (this refusal comes before S5's), without reading record state and with no `change_hash`. Both refusals of this requirement come after the part of step 1 of the core's Section 6 that reads no record state and after the input check of step 2, and before any change hash is computed and before the record-scoped part of step 1 (S60(c), S78): a request for an operation the credential may not use is refused `permission_denied`, and one whose input fails that check is refused `invalid_input`, before either. The read-domain check of S72 is placed as stated below. Where the server does not offer the server-issued profile for a covered operation, or the account allows for it no approver type that the server-issued profile can give (that profile gives `person` and `grant`), the server MUST refuse every request for it with `approver_not_authorized`, without reading record state and with no `change_hash`. For a covered query the two clauses meet as follows. Where the server offers no server-issued profile for the operation, this clause applies to every request and takes precedence over S72: the answer is `approver_not_authorized` for a principal that holds the operation's write permission, before any S72 read-domain check, and does not vary with the principal's read domain or with record state. Where the server does offer the profile, this clause does not apply, and S72's `permission_denied` at step 1 of Section 6 is the only step 1 refusal for the query. The refusal members `current` and `records`, the last sentence of I1 and the clause of conformance test 40 on `current` and `records` are withdrawn.
+- S66. A covered operation (S67) cannot be approved through an organization's issuer. For such an operation the server MUST NOT list `issuers`, whatever the principal may read, and MUST refuse a receipt presented for it with `approver_not_authorized`, whatever the number of receipts presented (this refusal comes before S5's), without reading record state and with no `change_hash`. Both refusals of this requirement come after the part of step 1 of the core's Section 6 that reads no record state and after the input check of step 2, and before any change hash is computed and before the record-scoped part of step 1 (S60(c), S78): a request for an operation the credential may not use is refused `permission_denied`, and one whose input fails that check is refused `invalid_input`, before either. The read-domain check of S72 is placed as stated below. Where the server does not offer the server-issued profile for a covered operation, or the account allows for it no approver type that the server-issued profile can give (that profile gives `person` and `grant`), the server MUST refuse every request for it with `approver_not_authorized`, without reading record state and with no `change_hash`, except that a repeat of a consumed request key that carries no receipt is answered as S69 states. When that condition begins to hold for an operation in an account, every pending and approved record of the operation in that account is closed as superseded and never matched again (S84), also for a request in flight (S13), and its page says that a setting changed. The first atomic step that finds the condition holding does this, the consumption transaction and the display of a page of such a record included, also where the request is refused: it is an effect of the setting, not of a `decline` or `cancel` the request carries (S30). While it holds, no approval record of the operation is created, approved or consumed in that account, also for a request in flight; a request that would do so is refused with `approver_not_authorized`, as above. A request already matched to a grant is different: it completes on a server that completes a request under the settings it was verified with, and a server that applies the changed setting in flight handles it again from step 1, where it gets that refusal (S13, S35). For a covered query, that clause, where its condition holds, takes precedence over S72: the answer, that exception apart, is `approver_not_authorized` for a principal that holds the operation's write permission, before any S72 read-domain check, and does not vary with the principal's read domain or with record state. Where its condition does not hold, S72's `permission_denied` at step 1 of Section 6 is the only read-domain refusal for the query. The refusal members `current` and `records`, the last sentence of I1 and the clause of conformance test 40 on `current` and `records` are withdrawn.
 
 ## 3. Carrying a receipt
 
@@ -99,7 +99,13 @@ settings under the core's S23.
   issuer or key stops being accepted on every instance (at most 1 hour). Unknown `kid` values trigger
   at most one refresh of an issuer's keys per minute. A `kid` still unknown after the one permitted
   refresh is refused with `approval_invalid`. Within an account, a key MUST NOT be registered under
-  more than one issuer identifier, so one approval cannot be spent under two names.
+  more than one issuer identifier, so one approval cannot be spent under two names. The server MUST
+  refuse to register a key that carries, at any depth, a private or symmetric member (`d`, `p`, `q`,
+  `dp`, `dq`, `qi`, `oth` or `k`), and keys given that are not a list of JSON objects. It MUST store
+  nothing of such a registration and MUST record the refusal without the member's value. A refresh that
+  brings a key with such a member is one that could not be obtained: the server MUST store nothing of
+  it, keeps the keys it held, and MUST refuse the request that caused it with `approval_unavailable`,
+  also where a valid cached key exists.
 
 The case of no usable key source and no valid cached key is `approval_unavailable` (S15).
 
@@ -110,8 +116,12 @@ asking again, as long as the change is inside the grant. Each receipt carries th
 `max_records` and `expires`.
 
 A grant object, as kept by the issuer, has `id`, `granted_by`, `principal`, `audience`, `account`,
-`operations`, `fields`, `max_records`, `not_before` and `expires`. Its terms never change. A wider grant
-is a new grant.
+`operations`, the kind of write and the object type of the change it was made from, `fields`,
+`max_records`, `not_before` and `expires`. Its terms never change. A wider grant is a new grant. A grant
+covers that kind of write (create, update or delete) and that object type only. `fields` limits nothing
+in a delete, so a grant made from a delete covers every delete of that object type within its count.
+The receipt does not carry the kind of write, so the server cannot check it: this limit is the issuer's
+to keep.
 
 The server's counter (S18) decides. The issuer's own count in I3 only avoids issuing receipts that
 will be refused. A grant revoked at the issuer stops working when the issuer stops issuing receipts
@@ -130,8 +140,12 @@ minutes.
   reading can be measured.
 - I3. A grant MUST be created by a person under I1 and I2, with the grant's terms displayed in place of
   one change. Before issuing under a grant, the issuer MUST check the change object against every term
-  of the grant: principal, audience, account, operations, fields, validity period and its own count of
-  remaining records.
+  of the grant: principal, audience, account, operations, kind of write, object type, fields, validity
+  period and its own count of remaining records. The kind of write, the object type, the fields and the
+  count are those of the write the server will make (S4). An issuer MUST NOT issue under a grant for
+  another kind of write or object type than the grant records, and under a grant that records no kind
+  of write it MUST issue for updates only; such a grant records no object type either, so it covers an
+  update of any object type within its fields.
 - I4. A policy receipt MUST come from evaluating a policy the organization registered with the issuer,
   and MUST carry that policy's identifier and version hash. The policy evaluates the change object. It
   MAY also use other inputs, but only inputs the issuer obtains itself from sources the organization

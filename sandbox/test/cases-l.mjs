@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
-import { OP, hash, Core } from '../src/core.mjs';
+import { OP, CREATE, ISSUER, hash, Core } from '../src/core.mjs';
 import { Sor } from '../src/sor.mjs';
+import { Issuer } from '../src/issuer.mjs';
+import { ServerIssued } from '../src/server-issued.mjs';
 import { runtime } from '../src/runtime.mjs';
+import { printRecord } from '../src/deployment-record.mjs';
+import { jwk } from '../src/receipt.mjs';
 import { REGISTRY } from '../src/settings.mjs';
 const vectors=JSON.parse(readFileSync(new URL('../spec/vectors/vectors.json',import.meta.url)));
 // Start the runtime with exactly these environment values, restoring the process's own
@@ -166,6 +170,29 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,sd
       k.core.admin(admin,'settings',{grant_seconds_limit:31536000});
       assert.equal(call(k,req(k,'grant-limit-211-late-2')).approval?.error,'approval_required','loosening the second ceiling revives no expired grant');
       assert.equal(k.count(),1,'no further write under the loosened limits');
+      // The same where the administrator's process has no approval pages, as a script beside a
+      // running server has none: it shortens what is in the store (S84).
+      // Off: tightening-needs-approval-pages.
+      const beside=(x,...changes)=>{const sor=new Sor(x.db);try{const core=new Core(sor,{adminCredential:admin,now:x.now});for(const change of changes)core.admin(admin,'settings',change);}finally{sor.close();}};
+      const left=[],same=(label,actual,expected)=>{if(actual!==expected)left.push(`${label}: ${actual} instead of ${expected}`);};
+      for(const covered of [false,true]) {
+        const kind=covered?'covered':'not covered',e=setup({preconditions:covered}),made=e.now();
+        const er=req(e,'beside-211'),token=ask(e,er);
+        beside(e,{pending_lifetime_seconds:60},{pending_lifetime_seconds:3600});
+        same(kind+', the approval request ends at the tightened limit',(covered?e.pending.contextOf(token):e.pending.get(token)).expires,made+60);
+        e.time(made+61);
+        assert.throws(()=>e.pending.page(token,{id:'test-person',authenticated:true},'beside-211'),/expired/,kind+': the page of the expired request offers no decision');
+        const g=setup({preconditions:covered}),gid=ask(g,req(g,'beside-211-seed')),gb=browser(g),start=g.now();await gb.login();await gb.show(gid);
+        const record=covered?{record:g.core.db.prepare('SELECT id FROM pending').get().id}:{};
+        assert.equal((await gb.decide(gid,'grant',{max_records:8,expires:start+900,...record})).status,200);
+        beside(g,{grant_charge_limit:1,grant_seconds_limit:60},{grant_charge_limit:1000,grant_seconds_limit:3600});
+        const row=g.pending.grants.get(g.core.db.prepare('SELECT id FROM server_grants').get().id);
+        same(kind+', the grant keeps the tightened record limit',row.max_records,1);
+        same(kind+', the grant keeps the tightened lifetime',row.expires,start+60);
+        let writes=0;for(let n=0;n<3;n++)if(call(g,req(g,'beside-211-'+n)).ok)writes++;
+        same(kind+', writes under the grant',writes,1);
+      }
+      assert.deepEqual(left,[]);
       // A loosening of the grant limits widens no existing grant.
       const w=setup(),wr=req(w,'grant-loosen-211'),wid=ask(w,wr),wb=browser(w);await wb.login();await wb.show(wid);
       assert.equal((await wb.decide(wid,'grant',{max_records:2,expires:w.now()+100})).status,200);
@@ -182,35 +209,106 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,sd
       s.core.admin(admin,'settings',{skew_seconds:60,retention_floor_seconds:400});
       const late=call(s,sr);
       assert.equal(late.ok,false,'S84: raising the skew revives no expired approval');
-      assert(['approval_expired','approval_required'].includes(late.approval?.error),'the expired approval is refused, not accepted');
+      assert.equal(late.approval?.error,'approval_required','the expired approval is no approval: the request is asked for again');
       assert.equal(s.count(),0,'nothing from the expired approval runs');
+      // The same where a lowered skew ended it, and the skew is raised again.
+      // Off: skew-tightening-not-stored.
+      const kept=[];
+      for(const covered of [false,true]) {
+        const t=setup({preconditions:covered,skew_seconds:60}),tr=req(t,'skew-lowered-211'),tid=ask(t,tr),tb=browser(t);await tb.login();await tb.show(tid);
+        assert.equal((await tb.decide(tid,'approve')).status,200);
+        t.time(t.now()+330);
+        t.core.admin(admin,'settings',{skew_seconds:0});t.core.admin(admin,'settings',{skew_seconds:60});
+        if(call(t,tr).ok||t.count())kept.push('an approval that expired under the lowered skew ran, covered='+covered);
+      }
+      assert.deepEqual(kept,[]);
+      // S84, S81: a tightening is judged against the value that was in force, not against a stored
+      // value outside the limits, which never was. Off: tightening-judged-by-stored-value.
+      const judged=[];
+      for(const covered of [false,true])for(const bad of [0,'"x"']) {
+        const v=setup({preconditions:covered}),made=v.now();
+        v.core.db.prepare(`UPDATE settings SET json=json_set(json,'$.pendingLifetime',json('${bad}')) WHERE id=1`).run();
+        assert.equal(v.core.settings().pendingLifetime,3600,'fixture: the default is in force');
+        const vt=ask(v,req(v,'judged-211'));
+        v.core.admin(admin,'settings',{pending_lifetime_seconds:60});
+        const {expires}=covered?v.pending.contextOf(vt):v.pending.get(vt);
+        if(expires!==made+60)judged.push(`stored ${bad}, covered=${covered}: the request ends after ${expires-made} seconds`);
+      }
+      // The same for the skew: an approval made and expired while the default was in force.
+      for(const covered of [false,true]) {
+        const v=setup({preconditions:covered});
+        v.core.db.prepare("UPDATE settings SET json=json_set(json,'$.skew',120) WHERE id=1").run();
+        const vr=req(v,'judged-skew-211'),vt=ask(v,vr),vb=browser(v);await vb.login();await vb.show(vt);
+        assert.equal((await vb.decide(vt,'approve')).status,200);v.time(v.now()+330);
+        v.core.admin(admin,'settings',{skew_seconds:60,retention_floor_seconds:400});
+        if(call(v,vr).ok||v.count())judged.push('an approval that expired ran, covered='+covered);
+      }
+      assert.deepEqual(judged,[]);
+      // S18: a new grant is offered and made within the ceilings, also where the limits of the
+      // operation are higher. Off: grant-offer-ignores-ceiling.
+      const n=setup();n.core.admin(admin,'settings',{grant_charge_limit:2,grant_seconds_limit:60});
+      const nid=ask(n,req(n,'ceiling-211')),person={id:'test-person',authenticated:true},offer=n.pending.page(nid,person,'ceiling-211').grantOffer;
+      assert.deepEqual([offer.max_records,offer.max_expires],[2,n.now()+60],'the page offers more than the ceilings allow');
+      for(const [records,seconds] of [[3,60],[2,61]])assert.throws(()=>n.pending.createGrant(nid,person,records,n.now()+seconds,'ceiling-211'),/grant limits/);
+      n.pending.createGrant(nid,person,2,n.now()+60,'ceiling-211');
       assert.equal(f.core.settings().keyCacheSeconds,3600,'the key cache is a registry setting in force');
     },
     // 212. S87: `config_hash` and the deployment record cover every setting in force. Each
     // registry setting has a member in the record, and a change to the maximum lifetime or
     // the skew changes `config_hash` (E15, E15b). Off: deployment-record-omits-setting.
     async function configHashCoversEverySetting() {
-      const f=setup(),rec=f.core.deploymentRecord();
+      // S87: one deployment record for each account; every request here is one of account A.
+      const inChain=x=>x.core.records().filter(d=>d.record_phase==='deployment'&&(d.action_detail.account??A)===A).at(-1);
+      const f=setup(),rec=f.core.deploymentRecord(A);
       for (const e of REGISTRY) assert.equal(rec[e.name],f.core.settings()[e.key],e.name+' is in the record and equals the value in force');
       for (const name of ['max_lifetime_seconds','skew_seconds']) assert(name in rec,name+' is in the record');
-      const h0=f.core.configHash();
+      const h0=f.core.configHash(A);
       f.core.admin(admin,'settings',{skew_seconds:60,retention_floor_seconds:400});
-      assert.notEqual(f.core.configHash(),h0,'a change of the skew changes config_hash');
-      const h1=f.core.configHash();
+      assert.notEqual(f.core.configHash(A),h0,'a change of the skew changes config_hash');
+      const h1=f.core.configHash(A);
       f.core.admin(admin,'settings',{max_lifetime_seconds:1200,retention_floor_seconds:1260});
-      assert.notEqual(f.core.configHash(),h1,'a change of the maximum lifetime changes config_hash');
+      assert.notEqual(f.core.configHash(A),h1,'a change of the maximum lifetime changes config_hash');
       // The record is the one the audit chain records, and the hash is over the record
       // without its own hash member.
-      const {config_hash,...object}=f.core.deploymentRecord();
+      const {config_hash,...object}=f.core.deploymentRecord(A);
       assert.equal(hash(object),config_hash);
-      const deployment=f.core.records().at(-1);
-      assert.equal(deployment.record_phase,'deployment','the new record is in the chain');
+      const deployment=inChain(f);
+      assert(deployment,'the new record is in the chain');
       assert.equal(deployment.action_detail.deployment_record.config_hash,config_hash);
       // A consumption record carries the value in force.
       const r=req(f,'config-hash-212'),id=ask(f,r),b=browser(f);await b.login();await b.show(id);
       assert.equal((await b.decide(id,'approve')).status,200);
       assert(call(f,r).ok);
       assert.equal(f.core.records().filter(x=>x.record_phase==='consumption').at(-1).action_detail.config_hash,config_hash);
+      // S87: the account's approver types and those of an operation are both settings in
+      // force, so the record states both and a change of either changes config_hash, also
+      // where another operation has a list of its own.
+      const g=setup({approverTypes:['person','grant','policy'],operationTypes:{[CREATE]:['person']}}),failures=[];
+      const check=(label,run)=>{try{run();}catch(e){failures.push(label+': '+e.message);}};
+      const approve=owner=>{const q=req(g,owner),gid=ask(g,q);g.pending.page(gid,{id:'test-person',authenticated:true});g.pending.decide(gid,{id:'test-person',authenticated:true},true);return q;};
+      const allow=types=>{const before=g.core.configHash(A);g.core.admin(admin,'settings',{approverTypes:types});return before;};
+      check('members',()=>{
+        const record=g.core.deploymentRecord(A);
+        assert.deepEqual(record.approver_types,['person','grant','policy'],"the record states the account's approver types");
+        assert.deepEqual(record.operation_approver_types,{[CREATE]:['person']},'the record states the approver types set for an operation');
+      });
+      // S85: a type the account goes on allowing leaves the approval as it was.
+      const kept=approve('approver-types-212-kept'),first=allow(['person','grant']);
+      check('policy no longer allowed',()=>{
+        assert.notEqual(g.core.configHash(A),first,"a change of the account's approver types changes config_hash while another operation has its own list");
+        assert.equal(inChain(g).action_detail.deployment_record.config_hash,g.core.configHash(A),'the new deployment record is in the chain');
+      });
+      check('an approval of a type still allowed',()=>{
+        const out=call(g,kept);assert(out.ok,'the approval still matches, but the request was answered '+out.approval?.error);
+        assert.equal(g.core.records().filter(x=>x.record_phase==='consumption').at(-1).action_detail.config_hash,g.core.configHash(A),'its consumption record carries the config_hash in force');
+      });
+      // S85: a type the account stops allowing is no approval.
+      const stopped=approve('approver-types-212-stopped'),second=allow(['grant']);
+      check('person no longer allowed',()=>{
+        assert.equal(call(g,stopped).approval?.error,'approval_required',"a person's approval is no approval while the account does not allow person");
+        assert.notEqual(g.core.configHash(A),second,"a further change of the account's approver types changes config_hash");
+      });
+      assert.deepEqual(failures,[],'cases that failed');
     },
     // 213. `read_tool_denied_answer` has one value in this release, `absent`: the read tool
     // answers a record the principal may not read exactly as an absent identifier. The
@@ -355,9 +453,27 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,sd
           assert(refused,'a key that is not hexadecimal is refused at start: '+JSON.stringify(notHex.slice(0,12)));
           assert(/hexadecimal|256|state.?key/i.test(refused),'the refusal says the key must be hexadecimal: '+refused);
         }
+        // A key is generated only where none was given. A given one that is empty or no string is
+        // refused as any other, on a new store and on one that holds it; `null` is no key.
+        // Off: falsy-state-key-replaced.
+        const replaced=[];
+        for (const store of ['new','existing']) for (const given of ['',false,0]) {
+          const file=path.join(dir,`key-falsy-${store}-${JSON.stringify(given).length}-${typeof given}.sqlite`),options={adminCredential:'admin-key',settings:{preconditions:true}};
+          if (store==='existing') {const sor=new Sor(file);new Core(sor,options);sor.db.prepare("UPDATE settings SET json=json_set(json,'$.stateKey',json(?))").run(JSON.stringify(given));sor.close();}
+          else options.settings.stateKey=given;
+          const sor=new Sor(file);let refused='';
+          try { new Core(sor,options); } catch (e) { refused=e.message; } finally { sor.close(); }
+          if (!/the configured state key must be hexadecimal/.test(refused)) replaced.push(`${store} store, ${JSON.stringify(given)}: ${refused||'started'}`);
+        }
+        assert.deepEqual(replaced,[],'a configured key that is no key was not refused');
+        for (const [label,settings] of [['no key',{preconditions:true}],['null',{preconditions:true,stateKey:null}]]) {
+          const sor=new Sor(path.join(dir,`key-none-${label}.sqlite`));
+          assert.match(new Core(sor,{adminCredential:'admin-key',settings}).settings().stateKey,/^[0-9a-f]{64}$/,'a key is generated where the start gives '+label);
+          sor.close();
+        }
         // The administrative surface applies the same rule (S81, S61).
         const a=setup();
-        for (const notHex of ['zz','z'.repeat(64)]) {
+        for (const notHex of ['zz','z'.repeat(64),'',false,0,null]) {
           assert.throws(()=>a.core.admin(admin,'settings',{stateKey:notHex}),/hexadecimal|256|state.?key/i,'the admin call refuses a key that is not 256 hexadecimal digits');
           assert.equal(a.core.settings().stateKey,undefined,'no invalid key is stored');
         }
@@ -366,6 +482,40 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,sd
         const core=new Core(new Sor(db),{adminCredential:'admin-key',settings:{stateKey:KEY,preconditions:true}});
         assert.equal(core.settings().stateKey,KEY,'a 256-bit configured key is accepted');
         core.sor.close();
+        // S61: "All instances of a server share it", also two that start at once. The second starts
+        // and serves before each statement in turn that the first makes outside a transaction and
+        // that concerns the settings or the columns of a table; the key it found then is the one the
+        // store keeps, and both starts complete, also on a store without the columns added since.
+        // Off: state-key-written-outside-transaction, outcomes-migrated-outside-transaction,
+        // approval-tables-migrated-outside-transaction.
+        const storedKey=sor=>JSON.parse(sor.db.prepare('SELECT json FROM settings WHERE id=1').get().json).stateKey,lost=[];
+        const start=(sor,options)=>new ServerIssued(new Core(sor,options)),ADDED={outcomes:['request_key'],contexts:['locked_until','elicitations','client_action'],pending:['context','locked_until','elicitations','client_action','touched']};
+        const columns=sor=>Object.keys(ADDED).flatMap(table=>sor.db.prepare('SELECT name FROM pragma_table_info(?)').all(table).map(c=>table+'.'+c.name));
+        for(const store of ['new','without a key','of an earlier version']) {
+          let paused=true,pauses=0;
+          for(let at=0;paused;at++) {
+            const file=path.join(dir,`two-${store.length}-${at}.sqlite`),options={adminCredential:'admin-key',settings:{preconditions:true}};
+            if(store!=='new') {
+              const sor=new Sor(file);start(sor,options);
+              if(store==='without a key')sor.db.exec("UPDATE settings SET json=json_remove(json,'$.stateKey')");
+              else {sor.db.exec('DROP INDEX outcomes_rk; DROP INDEX pending_one_open');for(const [table,names] of Object.entries(ADDED))for(const name of names)sor.db.exec(`ALTER TABLE ${table} DROP COLUMN ${name}`);}
+              sor.close();
+            }
+            const first=new Sor(file),second=new Sor(file);let seen=0,theirs;paused=false;
+            for(const name of ['prepare','exec']) {
+              const run=first.db[name].bind(first.db);
+              first.db[name]=sql=>{if(!paused&&!first.db.isTransaction&&/settings|sqlite_master|table_info|ALTER|BEGIN/i.test(sql)&&seen++===at){paused=true;pauses++;start(second,options);theirs=storedKey(second);}return run(sql);};
+            }
+            try {
+              try {start(first,options);} catch(e) {lost.push(`${store}, statement ${at}: ${e.message}`);continue;}
+              for(const [table,names] of Object.entries(ADDED))for(const name of names)assert(columns(first).includes(table+'.'+name),`${store}: no ${table}.${name}`);
+              const kept=storedKey(second);assert.match(kept,/^[0-9a-f]{64}$/);
+              if(paused&&kept!==theirs)lost.push(`${store}, statement ${at}`);
+            } finally {first.close();second.close();}
+          }
+          assert(pauses>=3,'fixture: the second start came between the steps of the first');
+        }
+        assert.deepEqual(lost,[],'the first of two starts at once failed, or wrote over the key that the second one uses');
       } finally { rmSync(dir,{recursive:true,force:true}); }
     },
     // 218. Settings given at start on an existing database that differ from the stored
@@ -403,6 +553,112 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,sd
           assert(refused,'a start value disagreeing with the stored value is refused: '+JSON.stringify(settings));
         } finally { rmSync(dir,{recursive:true,force:true}); }
       }
+      // The same for each documented setting that has no row in the registry, whichever way it
+      // is written; the message never shows a state key. Off: start-compares-registry-only.
+      const ignored=[],keys=['ab'.repeat(32),'cd'.repeat(32)];
+      for(const [name,stored,given] of [['principal_model','delegated','service_account'],['principalModel','delegated','dedicated'],['approverTypes',['person','grant'],['person']],
+        ['operationTypes',{[OP]:['person'],[CREATE]:['grant']},{[OP]:['policy']}],['audience','https://a.example','https://b.example'],['approvers',{[A]:['p']},{}],['pageAdministrators',{[A]:['p']},{[A]:['q']}],
+        ['grantConfig',{[A]:{[OP]:{maxRecords:5,maxSeconds:60}}},{}],['removalSeconds',60,120],['guardedOperations',[OP],[]],['stateKey',...keys]]) {
+        const dir=mkdtempSync(path.resolve('.va-core10-'));
+        try {
+          const db=path.join(dir,'c.sqlite'),start=value=>new Core(new Sor(db),{adminCredential:'adm',settings:value===undefined?{}:{[name]:value}}).sor.close();
+          start(stored);start(stored);start();
+          if(name==='operationTypes')start({[CREATE]:['grant'],[OP]:['person']});
+          let refused='';try{start(given);}catch(e){refused=e.message;}
+          if(!/the database stores/.test(refused))ignored.push(name+': '+refused);
+          for(const key of keys)assert(!refused.includes(key),'the refusal shows a state key');
+        } finally { rmSync(dir,{recursive:true,force:true}); }
+      }
+      assert.deepEqual(ignored,[],'a differing start value is ignored');
+      // S81, S86, S87: while no setting can be read, no administrator's action writes, states or
+      // records settings that nobody chose: it is refused, the refusal is recorded and the store
+      // stays as it is. Off: admin-acts-on-unread-settings.
+      const registered=()=>{const x=setup();return JSON.parse(x.core.db.prepare('SELECT json FROM issuers WHERE account=? AND issuer=?').get(A,ISSUER).json);};
+      const acted=[],issuerOf=keys=>({account:A,issuer:'https://unread.example',keys,operations:[OP],types:['person']});
+      for(const damage of ["UPDATE settings SET json='{not json' WHERE id=1","UPDATE settings SET json='42' WHERE id=1",'DELETE FROM settings'])for(const again of [false,true])
+        for(const [label,action,data] of [['a setting','settings',{pending_cap:3}],['the deployment record','deploymentRecord',{account:A}],['a new issuer','issuer',issuerOf([])],['the removal of an issuer','removeIssuer',{account:A,issuer:ISSUER}],
+          ['the removal of an issuer that is not registered','removeIssuer',{account:A,issuer:'https://absent.example'}],['a key that another issuer has','issuer',issuerOf([jwk])],
+          ['the registered issuer with another cache time','issuer',{...registered(),cachedAt:1}],['the registered issuer with another member of its key','issuer',{...registered(),keys:[{...jwk,key_ops:['verify']}]}]]) {
+          const f=setup({preconditions:true,approver_model:'named',approvers:{[A]:['boss']}}),row=f.core.db.prepare('SELECT json FROM settings').get().json;
+          const held=()=>JSON.stringify(['settings','issuers','deployments'].map(t=>f.core.db.prepare('SELECT * FROM '+t).all()));
+          f.core.db.prepare(damage).run();
+          if(again)f.core=new Core(f.sor,{adminCredential:admin,now:f.now});
+          const before=held(),records=f.core.records().length,at=label+(again?' after a restart':'')+' with '+damage;
+          let refused='';try{f.core.admin(admin,action,data);}catch(e){refused=e.message;}
+          if(!/no setting can be read/i.test(refused))acted.push(at+': '+(refused||'accepted'));
+          if(held()!==before)acted.push(at+': the store changed');
+          const added=f.core.records().slice(records);
+          if(added.length!==1||added[0].outcome!=='refused'||added[0].principal!=='administrator'||!/no setting can be read/i.test(added[0].action_detail.error))acted.push(at+': recorded '+JSON.stringify(added.map(x=>[x.record_phase,x.outcome])));
+          f.core.db.prepare('INSERT OR REPLACE INTO settings VALUES(1,?)').run(row);
+          f.core.admin(admin,'settings',{pending_cap:3});
+          if(f.core.settings().approverModel!=='named'||f.core.settings().pendingCap!==3)acted.push(at+': the settings that were put back are not in force');
+        }
+      assert.deepEqual(acted,[]);
+      // A registration that changes nothing writes nothing, whether or not the settings can be
+      // read. The server's own time of its last look at the keys (S26) is no part of it: were it
+      // lost, a key would never expire. Off: unchanged-registration-rewrites-row.
+      for(const damaged of [false,true]) {
+        const f=setup(),row=()=>f.core.db.prepare('SELECT * FROM issuers WHERE account=? AND issuer=?').get(A,ISSUER),was=row(),{cachedAt,...again}=JSON.parse(was.json);
+        assert.equal(typeof cachedAt,'number','fixture: the store holds the time');
+        const {json}=f.core.db.prepare('SELECT json FROM settings').get(),records=f.core.records().length;
+        if(damaged)f.core.db.prepare("UPDATE settings SET json='{not json'").run();
+        for(const same of [again,{...again,cachedAt}]) {f.core.admin(admin,'issuer',same);assert.deepEqual(row(),was,'an unchanged registration wrote, no setting readable: '+damaged);}
+        assert.equal(f.core.records().length,records);
+        f.core.db.prepare('UPDATE settings SET json=?').run(json);
+      }
+      // The operator's printout too, and a start: one that registers the issuer it registered
+      // before serves, so that each request gets its refusal; one that changes it does not start.
+      for(const damage of ["UPDATE settings SET json='{not json' WHERE id=1",'DELETE FROM settings','DROP TABLE settings']) {
+        const dir=mkdtempSync(path.resolve('.va-unread-')),file=path.join(dir,'u.sqlite'),env={VA_DB:file,VA_ADMIN:'adm',VA_MODE:'organization',VA_TEST_ISSUER:'1'};
+        try {
+          const first=runtimeWith(env);first.core.db.prepare(damage).run();first.sor.close();
+          assert.throws(()=>printRecord({db:file,admin:'adm',account:first.account}),/no setting can be read/i);
+          const second=runtimeWith(env);
+          try{assert.equal(second.core.handle({account:second.account,principal:second.principal,operation:OP,args:{objectType:'contact',action:'update',records:[{id:'rec-EXAMPLE-42',properties:{owner:'x'}}]}}).approval?.error,'approval_unavailable');}finally{second.sor.close();}
+          assert.throws(()=>runtimeWith({...env,VA_ISSUER_PUBLIC_KEY:JSON.stringify({...jwk,kid:'other-key'})}),/no setting can be read/i);
+        } finally { rmSync(dir,{recursive:true,force:true}); }
+      }
+      // A store that had settings is no new one, also where nothing else was recorded in it yet: the
+      // printout refuses and does not put a row back. Off: lost-settings-row-replaced.
+      {
+        const dir=mkdtempSync(path.resolve('.va-lost-')),file=path.join(dir,'l.sqlite');
+        try {
+          const sor=new Sor(file);new Core(sor,{adminCredential:'adm',settings:{approver_model:'named'}});sor.db.exec('DELETE FROM settings');
+          assert.throws(()=>printRecord({db:file,admin:'adm'}),/no setting can be read/i);
+          assert.equal(sor.db.prepare('SELECT count(*) n FROM settings').get().n,0,'a row was put back');sor.close();
+          // A registered policy of the sandbox's issuer is something recorded too, by itself.
+          // Off: store-with-policy-is-new.
+          const other=path.join(dir,'p.sqlite'),kept=new Sor(other),core=new Core(kept,{adminCredential:'adm',settings:{approver_model:'named'}});
+          new Issuer(core).registerPolicy('adm','policy-218','v1',()=>true);kept.db.exec('DROP TABLE settings');
+          for(const table of ['audit','deployments','issuers','outcomes'])assert.equal(kept.db.prepare('SELECT count(*) n FROM '+table).get().n,0,'fixture: only the policy is recorded');
+          assert.throws(()=>printRecord({db:other,admin:'adm'}),/no setting can be read/i);
+          assert.equal(kept.db.prepare('SELECT count(*) n FROM settings').get().n,0,'a row was put back');kept.close();
+        } finally { rmSync(dir,{recursive:true,force:true}); }
+      }
+      // S81: a connection opened then lists the tools it would list, so that a request is refused.
+      {
+        const f=setup({preconditions:true});f.core.db.prepare("UPDATE settings SET json='{not json'").run();
+        await sdk(f,'server',async c=>{
+          assert((await c.listTools()).tools.some(t=>t.name==='copy_record_owner'),'the copy operation is not listed');
+          const r=await c.callTool({name:'manage_records',arguments:{objectType:'contact',records:[{id:'rec-EXAMPLE-42',properties:{owner:'x'}}]}});
+          assert.equal(JSON.parse(r.content[0].text).error,'approval_unavailable');
+        },undefined,{VA_PRECONDITIONS:'1'});
+      }
+      // A value given at start by either name is changed later by either name, and the store
+      // and the audit record hold the change.
+      const other={pending_lifetime_seconds:[1800,900],approver_notification:[true,false],retention_floor_seconds:[4000,5000],approver_model:['named','administrators'],checked_not_atomic_operations:[['mcp:tools/call:manage_records'],[]],principal_model:['delegated','service_account']};
+      const wrong=[];
+      for(const e of [...REGISTRY.filter(e=>e.name!=='read_tool_denied_answer'),{name:'principal_model',key:'principalModel'}])for(const at of [e.name,e.key])for(const later of [e.name,e.key]) {
+        const [first,next]=other[e.name]??[50,40],sor=new Sor(':memory:');sor.conditional=false;
+        try {
+          const core=new Core(sor,{adminCredential:'adm',settings:{[at]:first}}),value=()=>core.deploymentRecord()[e.name];
+          assert.deepEqual(value(),first);core.admin('adm','settings',{[later]:next});
+          assert.deepEqual(value(),next,'the change is discarded');
+          const changed=Object.values(core.records().filter(x=>x.record_phase==='settings').at(-1).action_detail.changed);
+          assert.deepEqual(changed,[{old:first,new:next}],'the audit record differs from what changed');
+        } catch(err) {wrong.push(`${at}, then ${later}: ${err.message.split('\n')[0]}`);} finally {sor.close();}
+      }
+      assert.deepEqual(wrong,[],'a setting given at start cannot be changed');
       // A start value that matches the store starts fine.
       const dir=mkdtempSync(path.resolve('.va-start10-ok-'));
       try {

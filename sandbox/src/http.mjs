@@ -6,6 +6,7 @@ import path from 'node:path';
 import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { mutated } from './core.mjs';
+import { toolOf } from './fields.mjs';
 import { runtime } from './runtime.mjs';
 
 // S79: the client's scheme comes from the server's own socket or from a configured,
@@ -67,6 +68,7 @@ export function createHandler(r) {
     if(m==='expired'||m==='expired or consumed'||m==='expired or decided')return mutated('unknown-link-says-expired')
       ?['This approval link has expired','Ask the assistant to request the change again, then open the new link it gives you.']
       :['This approval link is not valid or is no longer active','Ask the assistant to request the change again if it is still needed.'];
+    if(m==='approval_unavailable')return ['This page is not available now','The server cannot read its settings, so nothing can be shown or decided here and nothing was recorded. Try again later. If this continues, tell the administrator of this server.'];
     if(m==='first decision is final')return ['A decision was already recorded for this change','The first decision stands and nothing further can be decided here.'];
     if(m==='change must be displayed to this session')return ['This change was not displayed to you in this session','Open the approval link, review the change on the page, then decide.'];
     if(m==='permission_denied')return ['You are not permitted to approve this change','Ask a person who has the needed permission in this account to review it.'];
@@ -151,13 +153,15 @@ export function createHandler(r) {
           // stands is the named record's own. A grant made from an earlier record of
           // the context is history and does not stop a decision on its new record.
           const standing=contextToken?r.pending.standingFor(contextToken,f.get('record')):r.pending.outcome(match[1]);
-          if(standing&&f.get('decision')!==standing.kind&&!mutated('error-page-hides-decision'))throw Object.assign(Error('first decision is final'),{standing});
+          if(standing&&f.get('decision')!==(standing.decided??standing.kind)&&!mutated('error-page-hides-decision'))throw Object.assign(Error('first decision is final'),{standing});
           if(f.get('decision')==='grant') {
             if([...f.keys()].some(k=>!['csrf','decision','max_records','minutes','shape','record'].includes(k)))throw Error('grant terms are fixed');
             const g=contextToken
               ?r.pending.decideNamed(contextToken,f.get('record'),session.person,(id)=>r.pending.createGrantMinutes(id,session.person,Number(f.get('max_records')),Number(f.get('minutes')),session.id,f.get('shape')))
               :r.pending.createGrantMinutes(match[1],session.person,Number(f.get('max_records')),Number(f.get('minutes')),session.id,f.get('shape'));
-            return html(grantConfirmation(g),'Grant created');
+            // S34: whether the request the grant was made from can run under it now.
+            const from=r.pending.get(contextToken?f.get('record'):match[1])?.display.change;
+            return html(grantConfirmation(g,!!from&&r.pending.grants.barred(from)),'Grant created');
           }
           const d=contextToken
             ?r.pending.decideNamed(contextToken,f.get('record'),session.person,(id)=>r.pending.decide(id,session.person,f.get('decision')==='approve',session.id))
@@ -181,7 +185,10 @@ export function createHandler(r) {
         if(d.resolution)return html(resolutionPage(d),'Change not available');
         return html(approvalPage({...d,now:r.core.now()},session.csrf),'Review change');
       }
-      if(pathname.startsWith('/records')&&req.method==='PATCH') {
+      // The mapping is what toolOf() takes for it, so no other target reaches the core as an
+      // operation nobody defined. Off: http-mapping-by-prefix.
+      const operation=`http:${req.method}:${req.url}`;
+      if(mutated('http-mapping-by-prefix')?pathname.startsWith('/records')&&req.method==='PATCH':toolOf(operation)!==undefined) {
         if(!mutated('http-mapping-unauthenticated')&&!tokenMatches(req)) {
           errorCode='unauthorized';
           return send(401,'application/problem+json',JSON.stringify({type:'https://enforcedapproval.org/problems/unauthorized',title:'unauthorized'}));
@@ -191,7 +198,7 @@ export function createHandler(r) {
         // header, and every header that would change what the write does (S4). The one
         // shapeRequest in the core parses and refuses; nothing is parsed here.
         const tokens=req.rawHeaders.filter((_,i)=>i%2===0).filter(k=>k.toLowerCase()==='approval-receipt');
-        const result=r.core.handle({account:r.account,principal:r.principal,operation:`http:${req.method}:${req.url}`,rawArguments:body,receipt:tokens.length>1?[]:req.headers['approval-receipt'],effects:Object.fromEntries(Object.entries(req.headers).filter(([k])=>k.startsWith('x-write-')))});
+        const result=r.core.handle({account:r.account,principal:r.principal,operation,rawArguments:body,receipt:tokens.length>1?[]:req.headers['approval-receipt'],effects:Object.fromEntries(Object.entries(req.headers).filter(([k])=>k.startsWith('x-write-')))});
         if(!result.ok){errorCode=result.approval.error;return problem(result);}return send(200,'application/json',JSON.stringify(result.result));
       }
       errorCode='not_found';return problemResponse(404,'not_found','There is no page at this address','Go back to the assistant and use one of the links it gives you.');
@@ -207,7 +214,9 @@ export function createHandler(r) {
       // the outcome page saying which decision stands.
       const decidedId=e?.standing?undefined:/^\/approve\/([a-f0-9-]+)$/.exec(req.url??'')?.[1];
       let standing=e?.standing;
-      if(!standing&&decidedId&&r.pending&&['first decision is final','expired or decided','expired or consumed'].includes(String(e?.message))&&!mutated('error-page-hides-decision'))standing=r.pending.outcome(decidedId)??r.pending.contextOutcome?.(decidedId);
+      if(!standing&&decidedId&&r.pending&&['first decision is final','expired or decided','expired or consumed'].includes(String(e?.message))&&!mutated('error-page-hides-decision'))
+        // S81: the outcome can be refused too; the page then says that. Off: refused-outcome-breaks-error-page.
+        try{standing=r.pending.outcome(decidedId)??r.pending.contextOutcome?.(decidedId);}catch(refused){if(mutated('refused-outcome-breaks-error-page'))throw refused;e=refused;}
       if(standing&&!mutated('error-page-hides-decision')){errorCode='first decision is final';return send(403,'text/html; charset=utf-8',document(outcomePage(standing,true),outcomeTitle(standing)));}
       // S68(4): a decision that names a record which is no longer the context's open
       // record records nothing and shows the current request.
@@ -218,7 +227,11 @@ export function createHandler(r) {
           // S67/S50 (finding 8): where the context holds no open record, as after an
           // approval expired unused, the page shows the outcome it holds now.
           if(d?.contextOutcome){errorCode='request changed';return send(403,'text/html; charset=utf-8',document(outcomePage(d.contextOutcome),outcomeTitle(d.contextOutcome)));}
-        }catch{}
+        }catch(refused){
+          // S58, S81: where no page can be shown now, that is what happened.
+          // Off: request-changed-hides-unavailable.
+          if(String(refused?.message)==='approval_unavailable'&&!mutated('request-changed-hides-unavailable'))e=refused;
+        }
       }
       const [heading,next]=explain(e);errorCode=String(e?.message??'unknown');return send(403,'text/html; charset=utf-8',document(`<h1>${heading}</h1><p><strong>What to do next:</strong> ${next}</p>`,'Problem'));
     }

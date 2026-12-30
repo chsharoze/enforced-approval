@@ -1,14 +1,27 @@
 import crypto from 'node:crypto';
 import { ServerGrants } from './server-grants.mjs';
-import { hash, jcsTotal } from './json.mjs';
+import { hash, jcsTotal, object } from './json.mjs';
 import { actionFor, mutated, acceptsChangeTag } from './core.mjs';
-import { copySource, requestArguments } from './fields.mjs';
+import { checked, copySource, requestArguments } from './fields.mjs';
 import { authorize, resolveIdentifier } from './authorize.mjs';
 import { approvedWindowEnd, lockIsRunning, responseDecision } from './connection-response.mjs';
 export const ELICITATION_BOUND = 3;
 export class ServerIssued {
   constructor(core, baseURL='http://127.0.0.1:8787') {
     this.core=core; this.db=core.db; this.baseURL=baseURL;
+    // One transaction looks at the tables and changes them, so that of two servers that start at
+    // once the second finds the columns that the first one added.
+    // Off: approval-tables-migrated-outside-transaction.
+    if (mutated('approval-tables-migrated-outside-transaction')) this.#tables();
+    else {
+      this.db.exec('BEGIN IMMEDIATE');
+      try { this.#tables(); this.db.exec('COMMIT'); } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    }
+    this.grants=new ServerGrants(core);core.pending=this;
+    // A store whose settings already leave no type (S66).
+    if (!mutated('no-type-start-leaves-open')) core.closeWithoutServerIssuedType();
+  }
+  #tables() {
     this.db.exec('CREATE TABLE IF NOT EXISTS displays(id TEXT PRIMARY KEY, at INTEGER)');
     this.db.exec(`CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY, hash TEXT UNIQUE, principal TEXT, expires INTEGER, status TEXT, json TEXT, claims TEXT, elicitations INTEGER DEFAULT 0, client_action TEXT);`);
     // S67: the approval records of one request key are grouped into an approval context.
@@ -57,7 +70,6 @@ export class ServerIssued {
     if (!cols.includes('touched')) this.db.prepare('ALTER TABLE pending ADD COLUMN touched INTEGER DEFAULT 0').run();
     this.db.exec('CREATE TABLE IF NOT EXISTS read_epoch(id INTEGER PRIMARY KEY CHECK(id=1), n INTEGER)');
     this.db.prepare('INSERT OR IGNORE INTO read_epoch VALUES(1,0)').run();
-    this.grants=new ServerGrants(core);core.pending=this;
   }
   epoch() { return this.db.prepare('SELECT n FROM read_epoch WHERE id=1').get().n; }
   touch(id) { this.db.prepare('UPDATE read_epoch SET n=n+1 WHERE id=1').run(); const n=this.epoch(); if(id)this.db.prepare('UPDATE pending SET touched=? WHERE id=?').run(n,id); return n; }
@@ -73,7 +85,15 @@ export class ServerIssued {
     this.db.prepare("UPDATE contexts SET status='expired' WHERE expires<=? AND status IN ('open','denied','cancelled')").run(now);
     this.db.prepare("UPDATE pending SET status=CASE WHEN status IN ('pending','approved') THEN 'expired' ELSE status END, hash=hash||'#'||id WHERE instr(hash,'#')=0 AND context IN (SELECT token FROM contexts WHERE status='expired')").run();
   }
-  get(id) { if(!mutated('context-expiry-lazy'))this.expireDue(); const r=this.db.prepare('SELECT * FROM pending WHERE id=?').get(id); return r && {...r,display:JSON.parse(r.json)}; }
+  get(id) { if(!mutated('context-expiry-lazy'))this.expireDue(); const r=this.db.prepare('SELECT * FROM pending WHERE id=?').get(id),display=r&&this.stored(r.json); return display && {...r,display}; }
+  // The request a record stores, or undefined where it cannot be read back: the server then does
+  // not recognise the record's links (S58). JSON without the members that every caller reads is no
+  // request either. Off: unparsable-record-breaks-page, stored-request-shape-unchecked.
+  stored(json) {
+    let held; try { held=JSON.parse(json); } catch(e) { if(mutated('unparsable-record-breaks-page'))throw e; return undefined; }
+    const c=held?.change,usable=object(c)&&['account','principal','operation'].every(m=>typeof c[m]==='string')&&object(c.arguments)&&(held.records==null||Array.isArray(held.records));
+    return usable||mutated('stored-request-shape-unchecked')?held:undefined;
+  }
   contextOf(token) { return this.db.prepare('SELECT * FROM contexts WHERE token=?').get(token); }
   // S91: the server's durable count, per pending record by change hash or per covered
   // context, decides whether another URL elicitation is returned. It is incremented only
@@ -118,7 +138,7 @@ export class ServerIssued {
     if (!r) {
       const ctx=this.contextOf(token); if (!ctx) return false;
       const base=this.db.prepare('SELECT json FROM pending WHERE context=? ORDER BY rowid DESC LIMIT 1').get(token); if (!base) return false;
-      display=JSON.parse(base.json);
+      display=this.stored(base.json); if (!display) return false;
       if (mutated('context-page-without-permission')) return true;
     } else if (mutated('page-view-without-permission')) return true;
     if (mutated('page-outcome-without-permission')) return true;
@@ -152,6 +172,14 @@ export class ServerIssued {
   lapsed(claims) {
     if(mutated('approval-stands-ignores-time-bounds'))return this.core.now()>=claims.exp+this.core.expirySkew(claims);
     return !this.core.approvalTimeValid(claims);
+  }
+  // S27 with step 7 of Section 6: an approval of an operation that is not covered can be used until
+  // it fails a time check, which is made within the allowed skew. The end of the pending lifetime
+  // is no such check, so it does not end the approval earlier; a covered one ends with its context
+  // (S67). The lookup, a sibling's match (stillOpen) and the unit of S35 all judge it so.
+  // Off: approval-ends-with-its-record.
+  usablePastRecord(row) {
+    return row?.status==='approved'&&!row.context&&!mutated('approval-ends-with-its-record')&&!this.lapsed(JSON.parse(row.claims));
   }
   // S67: "When an approved record expires unused inside its context, a non-reader is
   // answered as before the approval and a reader as S63 provides, a new pending record
@@ -221,7 +249,10 @@ export class ServerIssued {
     const lockEnd=owner?this.lockoutEnd(owner):0,locked=!!forcedLock||(!ignoreRunningLock&&keepsLock&&this.lockRunning(owner));
     if(locked&&deferRunningLock)return;
     const followDisplay=covered&&mutated('covered-cancel-follows-display')&&record&&this.db.prepare('SELECT 1 FROM page_displays WHERE record=?').get(record.id);
-    const decision=responseDecision({action,covered,context,record,now,locked,retry:locked?Math.max(0,lockEnd-now):0,
+    // S30: a decline voids an approval as long as it can be used, also within the skew. Off:
+    // decline-misses-approval-within-skew.
+    const approval=!covered&&action==='decline'&&!mutated('decline-misses-approval-within-skew')&&this.usablePastRecord(record)?JSON.parse(record.claims):undefined;
+    const decision=responseDecision({usableUntil:approval?approval.exp+this.core.expirySkew(approval):0,action,covered,context,record,now,locked,retry:locked?Math.max(0,lockEnd-now):0,
       standing:!covered&&action==='cancel'&&this.approvalStands(record,req.operation),
       prepared:covered&&action==='cancel'?this.responsePrepared(context,record,request_key):undefined,
       cancelVoids:responseAction==='cancel'&&mutated('cancel-voids'),replaceAction:mutated('client-action-replaced'),
@@ -254,11 +285,25 @@ export class ServerIssued {
   coveredPrelude(req, request_key) {
     this.db.exec('BEGIN IMMEDIATE');
     try { this.preludeLocked(req, request_key); this.db.exec('COMMIT'); }
-    catch(e) { this.db.exec(['approval_required','approval_denied','approval_cancelled'].includes(e.code)?'COMMIT':'ROLLBACK'); throw e; }
+    catch(e) { this.db.exec(e.modeOff||['approval_required','approval_denied','approval_cancelled','approver_not_authorized'].includes(e.code)?'COMMIT':'ROLLBACK'); throw e; }
+  }
+  // S28(4): a request in flight stops where this atomic step finds that the checked, not
+  // atomic mode is no longer enabled. The step commits: it closed the operation's records.
+  stopWhereModeOff(operation) {
+    if (!mutated('mode-off-ignored-in-flight') && this.core.closeWhereModeOff(operation)) throw this.core.modeOffRefusal();
   }
   preludeLocked(req, request_key) {
     const responseAction=req.inputResponses?.approve?.action;
     let ctx=this.contextFor(request_key,responseAction==='decline'||mutated('cancel-housekeeping-writes'));
+    if(!this.core.consumedOutcome({covered:true,request_key})) {
+      this.stopWhereModeOff(req.operation);
+      // S66: the same where the account no longer allows a type this profile can give.
+      const s=this.core.settings();
+      if(!mutated('no-type-ignored-in-flight')&&this.core.lacksServerIssuedType(req.operation,s)) {
+        this.core.closeWithoutServerIssuedType();
+        throw this.core.serverIssuedTypeRefusal();
+      }
+    }
     if(ctx&&(ctx.expires<=this.core.now()||ctx.status==='consumed'))ctx=null;
     // Off: free a still-counting ended context, or reopen it before preparation.
     if(ctx&&['denied','cancelled'].includes(ctx.status)&&!this.lockRunning(ctx)) {
@@ -295,12 +340,27 @@ export class ServerIssued {
     this.supersede(row.id,'settings_changed');
     return true;
   }
+  // S28(4), S66: whether a setting now stops every approval of the operation. Where it does,
+  // the operation's records are closed, in the caller's atomic step or in one of its own.
+  // `modeSwitch` names the mutation switch of the caller's step for the mode. Off:
+  // no-type-page-or-decision-ignored leaves S66 to the other steps.
+  closeWhereStopped(operation,modeSwitch) {
+    const own=!this.db.isTransaction;
+    if (own) this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const modeOff=!mutated(modeSwitch)&&this.core.closeWhereModeOff(operation),types=this.core.settings('types');
+      const noType=!mutated('no-type-page-or-decision-ignored')&&!!types&&this.core.lacksServerIssuedType(operation,types);
+      if (noType) this.core.closeWithoutServerIssuedType();
+      if (own) this.db.exec('COMMIT');
+      return modeOff||noType;
+    } catch(e) { if (own) this.db.exec('ROLLBACK'); throw e; }
+  }
   // S67: the lookup of an approved record in the request key's context, the one
   // open-record rule, supersession and staleness (S68(3)), and grant matching (S34).
   coveredLookup(req,p) {
     this.db.exec('BEGIN IMMEDIATE');
     try { const claims=this.coveredLocked(req,p); this.db.exec('COMMIT'); return claims; }
-    catch(e) { this.db.exec(['approval_required','approval_denied','approval_cancelled','approval_limit_reached'].includes(e.code)?'COMMIT':'ROLLBACK'); throw e; }
+    catch(e) { this.db.exec(e.modeOff||['approval_required','approval_denied','approval_cancelled','approval_limit_reached','approver_not_authorized'].includes(e.code)?'COMMIT':'ROLLBACK'); throw e; }
   }
   // S67: "The server MUST NOT replace or close a record on the strength
   // of a read of record state that began before the latest of: the creation of that
@@ -345,13 +405,20 @@ export class ServerIssued {
     )`).get(principal,now,+legacyUncovered,replacedId,replacedId,principal,now,+legacyUncovered);
   }
   coveredLocked(req,p) {
-    const now=this.core.now(), s=this.core.settings(), rk=p.request_key;
+    const now=this.core.now(), rk=p.request_key;
     const refuse=(code,details)=>{throw Object.assign(Error(code),{code,details});};
     let ctx=this.contextFor(rk,false);
     if (ctx && ctx.expires<=now && ctx.status!=='consumed') ctx=null;
     if (ctx?.status==='consumed' && !mutated('covered-replay-executes')) // the replay in Core.handle normally answers first
       throw Object.assign(Error('recorded'),{recorded:this.core.outcomeByRequestKey(rk)??{outcome:'unknown',at:now,change_hash:p.change_hash}});
     if (ctx?.status==='consumed') ctx=null; // covered-replay-executes: a new context, a new write
+    this.stopWhereModeOff(req.operation);
+    const s=this.core.settings();
+    // S66: also for a request verified before the setting changed. Off: create the record.
+    if (this.core.lacksServerIssuedType(req.operation,s) && !mutated('no-type-record-created')) {
+      this.core.closeWithoutServerIssuedType();
+      throw this.core.serverIssuedTypeRefusal();
+    }
     // A decision can have arrived since the prelude, while record state was read.
     if(ctx)this.connectionResponse(req,{covered:true,context:ctx,record:this.db.prepare('SELECT * FROM pending WHERE context=? ORDER BY rowid DESC LIMIT 1').get(ctx.token),request_key:rk});
     if(ctx&&mutated('covered-cap-repeats-count-again')&&this.pendingUnits(req.principal,now).count>=s.pendingCap)ctx=null;
@@ -425,7 +492,15 @@ export class ServerIssued {
     }
     refuse('approval_required');
   }
+  // S27: finding no usable approval, the cap and the creation of the pending record are one
+  // atomic step: the whole lookup is one transaction, so another request cannot act between
+  // them, and one that acted before is found here.
   lookup(req,p) {
+    // Off: count toward the cap before, and not inside, the step that creates the record.
+    if(mutated('cap-outside-creation-step')) {
+      p.earlyUnits=this.pendingUnits(req.principal,this.core.now());
+      this.core.sor.hit('before-record-creation',{req,p});
+    }
     this.db.exec('BEGIN IMMEDIATE');
     try {const claims=this.lookupLocked(req,p);this.db.exec('COMMIT');return claims;}
     catch(e) {
@@ -461,7 +536,7 @@ export class ServerIssued {
     if (disallowed) {retire=r;r=null;}
     const retained=r?.status==='consumed'&&JSON.parse(r.claims??'{}').grant;
     if(mutated('grant-double-execution')&&r?.status==='consumed'&&JSON.parse(r.claims??'{}').grant){this.db.prepare('DELETE FROM pending WHERE id=?').run(r.id);r=null;}
-    const keepExpiredApproval=approvedWindowEnd(r)>now;
+    const keepExpiredApproval=approvedWindowEnd(r)>now||this.usablePastRecord(r);
     if (r && r.expires<=now&&!retained&&!keepExpiredApproval&&responseAction!=='decline') {
       if(responseAction!=='cancel') {retire=r;deleteRetired=true;}
       r=null;
@@ -488,6 +563,19 @@ export class ServerIssued {
     if (r?.status==='approved' && !this.approvalBinds(JSON.parse(r.claims??'{}'))) {
       retire=r;r=null;
     }
+    // S27: an approval that fails a time check of step 7 is no approved record. It is closed
+    // only where the new pending record replaces it or a grant consumes the change; until
+    // then a raised maximum lifetime makes it usable again (S84).
+    // Off: lapsed-approval-not-replaced hands it on, to be answered approval_expired.
+    const lapsed=r?.status==='approved' && !mutated('lapsed-approval-not-replaced') &&
+      !mutated('skip-expiry') && this.lapsed(JSON.parse(r.claims));
+    if (lapsed) {retire=r;r=null;}
+    // Off: match a replaced approval again when it would pass every check.
+    if (mutated('replaced-approval-matches-again') && r?.status==='pending') {
+      const old=this.db.prepare("SELECT claims FROM pending WHERE hash LIKE ?||'#%' AND status IN ('expired','superseded') AND claims IS NOT NULL").all(p.change_hash)
+        .map(row=>JSON.parse(row.claims)).find(claims=>!this.lapsed(claims)&&this.approvalBinds(claims));
+      if (old) return old;
+    }
     // Off: reask-on-approved wrongly gates a page approval on the elicitation path.
     if (r?.status==='approved' && r.elicitations>=ELICITATION_BOUND && req.inputResponses?.approve?.action==='accept' && mutated('reask-on-approved')) refuse('approval_required',{});
     if (r?.status==='approved'||r?.status==='consumed') return JSON.parse(r.claims);
@@ -508,11 +596,18 @@ export class ServerIssued {
 
     if (mutated('accept-connection-accept') && (req.inputResponses?.approve?.action==='accept' || req.args?.confirmation)) return {iss:'server',jti:crypto.randomUUID(),iat:this.core.now(),exp:this.core.now()+300,change_hash:p.change_hash,approver:{type:'person',id:'connection'}};
     if (!r) {
-      const {count,first}=this.pendingUnits(req.principal,now,{
+      const {count,first}=p.earlyUnits??this.pendingUnits(req.principal,now,{
         legacyUncovered:legacyCap,replacedId:deleteRetired?retire.id:null,
       });
-      if (count<s.pendingCap) {
+      // Off: let another request act between the lookup and the creation of the record.
+      if (mutated('record-creation-not-atomic')) {
+        this.db.exec('COMMIT');this.core.sor.hit('before-record-creation',{req,p});this.db.exec('BEGIN IMMEDIATE');
+      }
+      // Off: lapsed-replacement-skips-cap admits the replacement of a lapsed approval at the cap.
+      if (count<s.pendingCap || (lapsed&&mutated('lapsed-replacement-skips-cap'))) {
         if (deleteRetired) this.db.prepare('DELETE FROM pending WHERE id=?').run(retire.id);
+        // S27: replaced for good. The hash moves aside, so no later request finds it.
+        else if (lapsed) this.db.prepare("UPDATE pending SET status='expired', hash=hash||'#'||id WHERE id=?").run(retire.id);
         else if (retire?.status==='approved') this.supersede(retire.id,'settings_changed');
         else if (retire) this.releaseEndedLock(retire);
         const id=crypto.randomBytes(24).toString('hex'); const display={change:p.change,current:p.current,records:p.records ?? null};
@@ -520,8 +615,9 @@ export class ServerIssued {
         this.db.prepare("INSERT INTO pending(id,hash,principal,expires,status,json) VALUES(?,?,?,?,'pending',?)").run(id,p.change_hash,req.principal,expiry,JSON.stringify(display));
         this.notify(req.account,id,req.principal,expiry);
       } else {
-        // Keep the settings-change closure even when the cap prevents replacement.
-        if (disallowed) this.supersede(retire.id,'settings_changed');
+        // The refusal at the cap changes no approval record, a voided one included (S27; the
+        // state table, LIMIT / W0). Off: cap-refusal-closes-disallowed-approval.
+        if (disallowed && mutated('cap-refusal-closes-disallowed-approval')) this.supersede(retire.id,'settings_changed');
         if (!mutated('cap-refuses-as-required')) // S27: at the cap say so, never "approval required"
           refuse('approval_limit_reached',{open:count,limit:s.pendingCap,retry_after:Math.max(0,first-now)});
       }
@@ -550,39 +646,10 @@ export class ServerIssued {
         .run(record,person,account,this.core.now(),`An approval request from ${principal} in ${account} is open until ${expires}.`);
     }
   }
-  // S84 with S67: lowering the pending lifetime takes effect for existing records and for
-  // existing contexts, not just for new ones. A covered context expires no later than its
-  // creation plus the lifetime now in force, so a person cannot approve into a context the
-  // new limit has already closed. For an uncovered record the new pending limit is measured
-  // from now. S30 preserves the person's approval window, including after a decline.
-  tightenLifetime(seconds) {
-    if (mutated('tightening-waits-for-new-records')) return;
-    const now=this.core.now();
-    // A context expires no later than its creation plus the lifetime now in force.
-    if (!mutated('covered-context-outlives-tightening'))
-      this.db.prepare("UPDATE contexts SET expires=created+?, locked_until=MIN(locked_until,created+?) WHERE status IN ('open','denied','cancelled') AND expires>created+?").run(seconds,seconds,seconds);
-    // A record that is not in a context expires at the new limit measured from now; a
-    // record in a context never outlives that context (S67: "No pending or approved record
-    // outlives its context").
-    const uncoveredStatuses=mutated('decline-keeps-original-pending-lifetime')
-      ? "('pending','denied','cancelled')" : "('pending','approved','expired','denied','cancelled')";
-    const pendingEnd=now+seconds;
-    const uncovered=this.db.prepare(`SELECT id,status,expires,claims FROM pending WHERE context IS NULL AND status IN ${uncoveredStatuses} AND expires>?`).all(pendingEnd);
-    const shorten=this.db.prepare('UPDATE pending SET expires=? WHERE id=?');
-    for (const row of uncovered) {
-      // Off: clip the window of a declined or an unused approval, respectively.
-      const keepWindow=row.status==='cancelled'
-        ? !mutated('tightening-clips-approved-decline') : !mutated('tightening-clips-live-approval');
-      const windowEnd=keepWindow?approvedWindowEnd(row,undefined,pendingEnd):0;
-      shorten.run(Math.min(row.expires,windowEnd||pendingEnd),row.id);
-    }
-    this.db.prepare("UPDATE pending SET expires=(SELECT MIN(contexts.expires,pending.expires) FROM contexts WHERE contexts.token=pending.context) WHERE context IS NOT NULL AND status IN ('pending','approved','denied','cancelled') AND EXISTS (SELECT 1 FROM contexts WHERE contexts.token=pending.context)").run();
-    this.db.prepare("UPDATE pending SET locked_until=MIN(locked_until,expires) WHERE locked_until IS NOT NULL AND locked_until>expires").run();
-  }
   // S50/S68(6): close a record as superseded, keeping it and its page; its hash is
   // moved aside so the change hash can belong to the consuming record.
   supersede(id, reason) {
-    this.db.prepare("UPDATE pending SET status='superseded', hash=hash||'#'||id, json=CASE WHEN ? IS NULL THEN json ELSE json_set(json,'$.superseded_reason',?) END WHERE id=?").run(reason??null,reason??null,id);
+    this.db.prepare("UPDATE pending SET status='superseded', hash=CASE WHEN instr(hash,'#')=0 THEN hash||'#'||id ELSE hash END, json=CASE WHEN ? IS NULL THEN json ELSE json_set(json,'$.superseded_reason',?) END WHERE id=?").run(reason??null,reason??null,id);
   }
   // S22 with S76: whether this signed-in person may decide the request.
   // S22 is unchanged in every model: the person must hold, in the account, the permission
@@ -599,10 +666,17 @@ export class ServerIssued {
   decision(id,person,kind,terms,session,act) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const r=this.get(id);if(!r||r.expires<=this.core.now()||['consumed','superseded'].includes(r.status))throw Error('expired or consumed');
+      const r=this.get(id);
+      // S28(4), S66: no record of the operation is approved while the mode is not enabled or
+      // the account allows no type this profile can give.
+      if(r&&this.closeWhereStopped(r.display.change.operation,'mode-off-decision-recorded')) {this.db.exec('COMMIT');throw Error('expired or consumed');}
+      if(!r||r.expires<=this.core.now()||['consumed','superseded'].includes(r.status))throw Error('expired or consumed');
+      // S81: "a page records no decision" while no setting can be read: who may approve is one.
       // S22: "The approving person MUST hold, in the account, the permission to make the
       // change themselves." The same decision is made for a grant (S33, S46).
       if(!person?.authenticated||!this.approverAllowed(person,r,kind==='grant'?'grant':'approve'))throw Error('permission_denied');
+      // S51: no decision from a person the page may not show the whole change to (S53).
+      if(!mutated('page-view-without-permission')&&!mutated('decision-without-view-check')&&!authorize(this.core.sor,person,{change:r.display.change,records:r.display.records},'view').allowed)throw Error('permission_denied');
       // S78: a record whose identifier resolves to another record offers no approval and
       // no grant; the page says so and a decision posted to it records nothing.
       if(!mutated('page-offers-approval-on-merge')&&this.resolutionsOf(r.display.change).length)throw Error('record resolved');
@@ -625,7 +699,7 @@ export class ServerIssued {
       if(kind==='grant'&&!prior&&!mutated('grant-decision-leaves-record-open'))this.db.prepare("UPDATE pending SET status='granted', hash=hash||'#'||id WHERE id=? AND status='pending'").run(id);
       this.touch(id);
       this.db.exec('COMMIT');return result;
-    }catch(e){this.db.exec('ROLLBACK');throw e;}
+    }catch(e){if(this.db.isTransaction)this.db.exec('ROLLBACK');throw e;}
   }
   // S67: "The audit record carries it." The request key of the context a record is in.
   requestKeyOf(r) { const key=r?.context?this.contextOf(r.context)?.request_key:undefined; return key!==undefined&&!mutated('audit-omits-request-key')?{request_key:key}:{}; }
@@ -634,8 +708,7 @@ export class ServerIssued {
   // source, which it only refers to: where either resolves to another record the write
   // is not sent (S78), so the page says so and offers no approval.
   resolutionsOf(change) {
-    const a=change.arguments,copy=mutated('copy-follows-merged-source')?null:copySource(change);
-    const named=a.records??(a.id?[{id:a.id}]:copy?[{id:copy.target},{id:copy.record}]:[]);
+    const copy=copySource(change),named=copy?(mutated('copy-follows-merged-source')?[]:[...checked(change),{id:copy.record}]):checked(change);
     return named.filter(e=>typeof e?.id==='string').map(e=>{const found=resolveIdentifier(this.core.sor,change.account,e.id);return found.redirected?{id:e.id,to:found.resolved}:null;}).filter(Boolean);
   }
   decide(id,person,approve,session=person?.id) {
@@ -687,8 +760,9 @@ export class ServerIssued {
     for(const row of this.db.prepare('SELECT id,status,expires,claims,json,context FROM pending WHERE expires<=?').all(this.core.now())) {
       if(!row.context&&approvedWindowEnd(row)>this.core.now())continue;
       // Outcomes are retained beyond the floor. Keep the request that supplies the
-      // sibling notice for as long as its retained outcome is unknown (S80/S69(3)).
-      if(row.status==='consumed' && !mutated('unknown-notice-follows-pending') && !(mutated('unknown-dropped-without-tag')&&!acceptsChangeTag(JSON.parse(row.json).change.operation)) && this.core.outcomeByJti('server',row.id)?.outcome==='unknown')continue;
+      // sibling notice for as long as its retained outcome, or that of an entry, is
+      // unknown (S80/S69(3)).
+      if(row.status==='consumed' && !mutated('unknown-notice-follows-pending') && !(mutated('unknown-dropped-without-tag')&&!acceptsChangeTag(JSON.parse(row.json).change.operation)) && this.core.outcomeUnsettled(this.core.outcomeByJti('server',row.id)))continue;
       if(!JSON.parse(row.claims??'{}').grant) this.db.prepare('DELETE FROM pending WHERE id=?').run(row.id);
     }
   }
@@ -698,24 +772,73 @@ export class ServerIssued {
   // (person approvals, keyed by receipt id) and the retained consumed pending row (the
   // shown change's hash and the grant id), so they survive record cleanup.
   outcome(id) {
+    // S50: a write that this instance is still carrying out is shown as such, not as one
+    // whose outcome is not known. Off: used-page-hides-running-write.
+    const now=row=>row&&!mutated('used-page-hides-running-write')&&this.core.isRunning(row)?'in_progress':row?.outcome;
     // S67: a covered link is the context token; its standing outcome is the context's.
-    if (!this.get(id)) { const o=this.contextOutcome(id); if (o) return o; }
+    let r=this.get(id);
+    if (!r) { const o=this.contextOutcome(id); if (o) return o; }
     const prior=this.db.prepare('SELECT result FROM page_decisions WHERE record=?').get(id);
-    if (prior) {try {const g=JSON.parse(prior.result);if (g && typeof g==='object' && g.id && g.made_at!==undefined){const usedAt=this.grantUsedAt(g);return {kind:'grant',at:g.made_at,...(usedAt===undefined?{}:{usedAt})};}}catch {}}
-    const r=this.get(id);
+    if (!r && !prior) return undefined;
+    // S28(4), S66: the page of a record is a step that closes the open records of its operation,
+    // itself or others, whatever its own state. Off: granted-record-outcome-leaves-open.
+    const stopped=!!r?.context && !mutated('record-outcome-leaves-open') && !(prior && mutated('granted-record-outcome-leaves-open')) && this.closeWhereStopped(r.display.change.operation,'mode-off-page-offers-decision');
+    if (stopped) r=this.get(id);
+    const unread=this.whileUnread(stopped,r,!!r && r.expires<=this.core.now(),'record-outcome-runs-on-defaults');
+    if (unread) return unread.outcome;
+    if (prior) {try {const g=JSON.parse(prior.result);if (g && typeof g==='object' && g.id && g.made_at!==undefined){const usedAt=this.grantUsedAt(g);return {kind:'grant',at:g.made_at,...(usedAt===undefined?{}:{usedAt,outcome:now(this.core.outcomeByHash(g.change_hash))})};}}catch {}}
     if (!r) return undefined;
-    // S68(6)/S70: a record closed at consumption says that the change already ran
-    // under another approval; it is never matched or decided again.
-    if (r.status==='superseded') return {kind:r.display.superseded_reason??'superseded'};
+    // S68(6)/S70: a record closed at consumption says that the change was already handled
+    // under another approval, with its recorded outcome; it is never matched or decided again.
+    if (r.status==='superseded') return this.closedOutcome(r);
+    // S70: the page of a stale record says that the request changed. Off: stale-page-unknown.
+    if (r.status==='stale' && !mutated('stale-page-unknown')) return {kind:'replaced'};
     let c={};try {c=JSON.parse(r.claims??'{}');}catch {}
     if (r.status==='approved' &&
         !this.core.approverTypeAllowed(this.core.settings(),r.display.change.operation,c?.approver?.type)) return {kind:'settings_changed'};
-    if (c.grant && ['approved','consumed'].includes(r.status)) {const g=this.grants.get(c.grant.id);return {kind:'grant',at:g?.made_at??c.iat,...(mutated('grant-outcome-stale')?{}:{usedAt:c.iat})};}
+    if (c.grant && ['approved','consumed'].includes(r.status)) {const g=this.grants.get(c.grant.id);return {kind:'grant',at:g?.made_at??c.iat,...(mutated('grant-outcome-stale')?{}:{usedAt:c.iat,outcome:now(this.core.outcomeByJti('server',id))})};}
     if (r.expires<=this.core.now()) return undefined;
-    if (r.status==='approved'||r.status==='consumed') return {kind:'approve',at:c.iat,until:c.exp,used:r.status==='consumed',...(r.status==='consumed'?{usedAt:this.consumedAt(id)}:{})};
+    // S85: an approval made under other configuration is not shown as usable either. The same
+    // decision posted again still gets its first result (S50), so the outcome names it.
+    if (r.status==='approved' && this.shownAsVoided(c)) return {kind:'settings_changed',decided:'approve'};
+    // S27/S50: an approval that lapsed unused, replaced or not yet, is not shown as usable.
+    // A covered request sent again keeps its link, that of the context (S67).
+    if ((!r.context||!mutated('covered-lapsed-record-page-unknown')) && c.approver?.type==='person' && (r.status==='expired'||(r.status==='approved'&&this.lapsed(c)))) return {kind:'lapsed',at:c.iat,until:c.exp,...(r.context?{}:{newLink:true})};
+    if (r.status==='approved'||r.status==='consumed') return {kind:'approve',at:c.iat,until:c.exp,used:r.status==='consumed',...(r.status==='consumed'?{usedAt:this.consumedAt(id),outcome:now(this.core.outcomeByJti('server',id))}:{})};
     if (r.status==='denied') return {kind:'deny',at:c.iat};
     if (r.status==='cancelled') return {kind:'cancelled',client_action:r.client_action};
     return undefined;
+  }
+  // S81: what a page says of a record or a context while no setting can be read. S28(4) gives one
+  // answer, for a record this closing closes: "its page says that a setting changed". An
+  // expired link says what an unknown one does (S58). Nothing else is said: of a request that was
+  // decided before, nothing was closed, and its outcome is refused for an operation that needs
+  // the checked, not atomic mode as for any other. Returns undefined where the settings can be
+  // read. Off: the caller's `off`; decided-outcome-told-where-mode-off.
+  whileUnread(stopped,row,expired,off) {
+    if (this.core.settings('page')) return undefined;
+    if (stopped && row?.status==='superseded' && JSON.parse(row.json).superseded_reason==='settings_changed') return {outcome:this.closedOutcome(row)};
+    if (expired) return {outcome:undefined};
+    if (!(stopped && mutated('decided-outcome-told-where-mode-off'))) this.core.requireSettings(off);
+    return undefined;
+  }
+  // Off: voided-approval-shown-as-usable.
+  shownAsVoided(claims) { return !mutated('voided-approval-shown-as-usable') && !this.approvalBinds(claims); }
+  // Why a record was closed as superseded, and whether a person had decided it before.
+  closedOutcome(row) {
+    const kind=JSON.parse(row.json).superseded_reason;
+    if (!kind) return this.handledOutcome(row.context,row.hash.split('#')[0]);
+    return {kind,...(kind==='settings_changed'&&row.claims==null?{undecided:true}:{})};
+  }
+  // S35/S68(6): the page of a record closed because its change was handled under another
+  // approval gives the outcome recorded for that approval. Where none was consumed, the
+  // record was replaced because the request changed (S68(3), S70).
+  handledOutcome(token,change_hash) {
+    const ctx=token?this.contextOf(token):undefined,request_key=ctx?.request_key;
+    const row=request_key!==undefined?this.core.outcomeByRequestKey(request_key):this.core.outcomeByHash(change_hash);
+    if (!row) return ctx?.status==='consumed'?{kind:'superseded',outcome:'unknown'}:{kind:'replaced'};
+    const running=this.core.inFlight.has(request_key!==undefined?'rk:'+request_key:row.iss+':'+row.jti);
+    return {kind:'superseded',outcome:running?'in_progress':row.outcome,recordedAt:row.at};
   }
   // When the shown change of a page-made grant ran under that grant, if it did.
   grantUsedAt(g) {
@@ -732,11 +855,21 @@ export class ServerIssued {
   }
   page(id,person,session=person?.id) {
     const r=this.get(id);
+    // S28(4), S66: displaying a page is a step that can find the setting changed.
+    if (r?.context && !mutated('record-page-leaves-open') && this.closeWhereStopped(r.display.change.operation,'mode-off-page-offers-decision')) {
+      // "and its page says that a setting changed", as the page of the context does, to a person
+      // who may see the request (S53). Off: closed-record-page-says-decided, closed-record-page-shown-to-any.
+      const now=this.get(id),sees=mutated('closed-record-page-shown-to-any')||(!!person?.authenticated&&authorize(this.core.sor,person,{change:r.display.change,records:r.display.records},'view').allowed);
+      const closed=sees&&now?.status==='superseded'&&now.expires>this.core.now()&&!mutated('closed-record-page-says-decided')?this.closedOutcome(now):undefined;
+      if (closed?.kind==='settings_changed') return {contextOutcome:closed};
+      throw Error('expired or decided');
+    }
     // S67: the approval link of a covered operation is the context token.
     if (!r) return this.contextPage(id,person,session);
     if(r.expires<=this.core.now())throw Error('expired');
     if(r.status!=='pending')throw Error('expired or decided'); // S50: only a pending record is shown as open
-    return {...this.renderRecord(r,person,session),siblings:this.earlierRequests(r.display.change)};
+    this.core.requireSettings('page-runs-on-defaults'); // S81: a display is recorded, and shows limits
+    return {...this.renderRecord(r,person,session),checkedNotAtomic:!mutated('record-page-silent-on-check')&&this.core.checkedNotAtomic(r.display.change.operation),siblings:this.earlierRequests(r.display.change)};
   }
   renderRecord(r,person,session) {
     // S53: "Before rendering a change, the server MUST check that the signed-in person
@@ -757,12 +890,14 @@ export class ServerIssued {
     }
     // S64: the page tells the approver that a record the change names is missing, or that
     // a record a create names already exists.
-    const a=r.display.change.arguments,create=actionFor(r.display.change.operation,a)==='create',notices={};
+    const a=r.display.change.arguments,create=actionFor(r.display.change.operation,a)==='create';
+    // Keyed by record identifier, like `current` in Core.prepare. Off: inherited-name-hides-notice.
+    const notices=mutated('inherited-name-hides-notice')?{}:Object.create(null);
     // S70/S64 (finding 1): a covered copy names its target; the page says whether it
     // exists, and whether the source the value is copied from exists.
     const copy=copySource(r.display.change);
     const copyNote=copy?{source:copy.record,target:copy.target,sourceMissing:!resolveIdentifier(this.core.sor,r.display.change.account,copy.record).exists}:undefined;
-    for(const e of a.records??(a.id?[{id:a.id}]:copy?[{id:copy.target}]:[])) {
+    for(const e of checked(r.display.change)) {
       if(typeof e?.id!=='string')continue;
       const old=resolveIdentifier(this.core.sor,r.display.change.account,e.id).exists;
       // S64: a create whose identifier is free is missing nothing and exists nowhere; a
@@ -783,7 +918,8 @@ export class ServerIssued {
     for (const row of this.db.prepare('SELECT id FROM pending WHERE context=?').all(token)) {
       const prior=this.db.prepare('SELECT result FROM page_decisions WHERE record=?').get(row.id);
       if (!prior) continue;
-      try { const g=JSON.parse(prior.result); if (g && typeof g==='object' && g.id && g.made_at!==undefined) return this.outcome(row.id); } catch {}
+      let g; try { g=JSON.parse(prior.result); } catch {}
+      if (g && typeof g==='object' && g.id && g.made_at!==undefined) return this.outcome(row.id);
     }
     return undefined;
   }
@@ -791,9 +927,26 @@ export class ServerIssued {
   contextOutcome(token) {
     const ctx=this.contextOf(token);
     if (!ctx) return undefined;
+    // S28(4), S66: giving the outcome of a context, decided or not, is a step that closes the
+    // operation's open records, as giving that of a record is. Off: context-outcome-leaves-open,
+    // decided-context-outcome-leaves-open; decided-context-page-leaves-open removes it here too,
+    // since the page of a decided context gives its outcome.
+    const last=this.db.prepare('SELECT json FROM pending WHERE context=? ORDER BY rowid DESC LIMIT 1').get(token),held=last&&this.stored(last.json);
+    if (last && !held) return undefined; // S58: a request that cannot be read back
+    const stopped=(ctx.status==='open'||!(mutated('decided-context-outcome-leaves-open')||mutated('decided-context-page-leaves-open'))) && !mutated('context-outcome-leaves-open') &&
+      held && this.closeWhereStopped(held.change.operation,'mode-off-page-offers-decision');
+    const latest=this.db.prepare('SELECT status,claims,json,hash,context FROM pending WHERE context=? ORDER BY rowid DESC LIMIT 1').get(token);
+    const unread=this.whileUnread(!!stopped,ctx.status==='open'?latest:undefined,ctx.status==='expired','context-outcome-runs-on-defaults');
+    if (unread) return unread.outcome;
     // A grant-decided record keeps its S50 outcome page also after the change ran
     // under the grant; "already ran under another approval" is for the rest.
-    if (ctx.status==='consumed') return this.grantOutcomeOf(token) ?? {kind:'superseded'};
+    if (ctx.status==='consumed') {
+      // S50: where the approval this context's page recorded is the one that was used, the
+      // page says so; "handled under another approval" is for the rest.
+      const used=this.db.prepare("SELECT id,claims FROM pending WHERE context=? AND status='consumed'").get(token);
+      const own=used&&!JSON.parse(used.claims??'{}').grant?this.outcome(used.id):undefined;
+      return own ?? this.grantOutcomeOf(token) ?? this.handledOutcome(token);
+    }
     if (ctx.status==='denied') {
       let at; try { at=JSON.parse(this.db.prepare("SELECT claims FROM pending WHERE context=? AND status='denied' ORDER BY rowid DESC LIMIT 1").get(token)?.claims??'{}').iat; } catch {}
       return {kind:'deny',at};
@@ -803,18 +956,20 @@ export class ServerIssued {
     // record, or a grant-decided one (S50's repeated-decision rule applies first, S68(4)).
     const approved=this.db.prepare("SELECT claims,json FROM pending WHERE context=? AND status='approved' ORDER BY rowid DESC LIMIT 1").get(token);
     if (approved) {
-      try {
-        const c=JSON.parse(approved.claims);
-        if (!this.core.approverTypeAllowed(this.core.settings(),JSON.parse(approved.json).change.operation,c.approver?.type)) return {kind:'settings_changed'};
+      let c; try { c=JSON.parse(approved.claims); } catch {}
+      if (c) {
+        if (!this.core.approverTypeAllowed(this.core.settings(),JSON.parse(approved.json).change.operation,c.approver?.type) || this.shownAsVoided(c)) return {kind:'settings_changed'};
         // S67/S50 (finding 8): an approval that expired unused is not shown as usable.
         if (this.lapsed(c) && !mutated('covered-expired-approval-refused')) return {kind:'lapsed',at:c.iat,until:c.exp};
         return {kind:'approve',at:c.iat,until:c.exp,used:false};
-      } catch {}
+      }
     }
     // S67: the context's latest record is an approval closed as expired unused, and no
     // later request has created the next pending record yet.
-    const latest=this.db.prepare('SELECT status,claims FROM pending WHERE context=? ORDER BY rowid DESC LIMIT 1').get(token);
     if (latest?.status==='expired') { try { const c=JSON.parse(latest.claims); return {kind:'lapsed',at:c.iat,until:c.exp}; } catch {} }
+    // S28(4), S85: the latest record was closed because a setting changed, and no later
+    // request has created the next one yet.
+    if (latest?.status==='superseded' && !mutated('context-page-forgets-closed-approval')) { const closed=this.closedOutcome(latest); if (closed.kind==='settings_changed') return closed; }
     return this.grantOutcomeOf(token);
   }
   // S67/S68(3): whenever the approval page of a covered operation renders, the server
@@ -823,7 +978,7 @@ export class ServerIssued {
   contextPage(token,person,session=person?.id) {
     this.db.exec('BEGIN IMMEDIATE');
     try { const d=this.contextPageLocked(token,person,session); this.db.exec('COMMIT'); return d; }
-    catch(e) { this.db.exec('ROLLBACK'); throw e; }
+    catch(e) { this.db.exec(e.closed?'COMMIT':'ROLLBACK'); throw e; }
   }
   contextPageLocked(token,person,session) {
     const now=this.core.now();
@@ -832,20 +987,32 @@ export class ServerIssued {
     if (!ctx || ctx.expires<=now) throw Error('expired');
     const base=this.db.prepare('SELECT * FROM pending WHERE context=? ORDER BY rowid DESC LIMIT 1').get(token);
     if (!base) throw Error('expired');
-    const baseDisplay=JSON.parse(base.json);
+    const baseDisplay=this.stored(base.json);
+    if (!baseDisplay) throw Error('expired');
     const permitted=!!person?.authenticated&&authorize(this.core.sor,person,{change:baseDisplay.change,records:baseDisplay.records},'view').allowed;
     // S53/S70/S58: the person's permission is checked before anything the record state
     // decides. A person not permitted to see the request gets the unknown-link wording
     // whether the approval still matches the record or the record has changed since.
     if (!permitted && !mutated('context-page-without-permission')) throw Error('expired');
+    // S28(4), S66: a display closes the operation's open records, also where this context is
+    // decided. Off: decided-context-page-leaves-open.
+    const stopped=(ctx.status==='open'||!mutated('decided-context-page-leaves-open'))&&this.closeWhereStopped(baseDisplay.change.operation,'mode-off-page-offers-decision');
+    // Where the outcome is refused (S81), nothing but that closing was done, and it stands: "it is
+    // an effect of the setting" (S28(4)). Off: closing-undone-by-refused-page. After any other
+    // failure nothing of the page stands, and the next step closes. Off: broken-page-commits.
+    const says=()=>{ try { return this.contextOutcome(token); } catch(e) { throw stopped&&(e.code==='approval_unavailable'||mutated('broken-page-commits'))&&!mutated('closing-undone-by-refused-page')?Object.assign(e,{closed:true}):e; } };
     if (ctx.status!=='open') {
       // S70/S58: a valid token whose context has no open record gets the unknown-link
       // wording for a person not permitted to see the request.
       if (!permitted) throw Error('expired');
-      const o=this.contextOutcome(token);
+      const o=says();
       if (!o) throw Error('expired');
       return {contextOutcome:o};
     }
+    // S28(4), S66: while the mode is not enabled, or the account allows no type this profile
+    // can give, the page creates no record and says that a setting changed.
+    if (stopped)
+      return {contextOutcome:says()??{kind:'settings_changed',undecided:true}};
     // S70/S50: the context's open record was decided by a grant. It is closed with that
     // outcome and kept; until a later request creates the context's next record, the
     // page shows the recorded outcome, not a decision form and not a new record.
@@ -912,7 +1079,37 @@ export class ServerIssued {
     // same account that differs only in the distinguishing argument was denied,
     // cancelled or consumed and the server still holds that record.
     const siblings=this.earlierRequests(r.display.change);
-    return {...d,recordId:open.id,contextToken:token,covered:true,staleNotice,grantHistory,siblings};
+    return {...d,recordId:open.id,contextToken:token,covered:true,checkedNotAtomic:this.core.checkedNotAtomic(r.display.change.operation),staleNotice,grantHistory,siblings};
+  }
+  // S34: whether a request of the same principal in the same account that differs only in
+  // the distinguishing argument is held as denied or cancelled while its lock lasts, or as
+  // consumed where its outcome, or that of an entry, is unknown or still in progress. An
+  // execution in progress has the outcome unknown from its consumption on (S13). The same where it
+  // is held as pending, or as approved and not yet consumed: a person has that change in hand. Off:
+  // grant-ignores-pending-sibling, grant-ignores-approved-sibling.
+  earlierRequestBars(change) {
+    if (!acceptsChangeTag(change.operation)) return false;
+    const without=c=>{const a=requestArguments(c);delete a.change_tag;return jcsTotal(a);};
+    const mine=without(change),own=jcsTotal(requestArguments(change));
+    return this.db.prepare("SELECT * FROM pending WHERE principal=? AND status IN ('pending','approved','denied','cancelled','consumed')").all(change.principal).some(row=>{
+      const undecided=['pending','approved'].includes(row.status);
+      if (undecided&&!this.stillOpen(row)) return false;
+      if (row.status==='pending'?mutated('grant-ignores-pending-sibling'):row.status==='approved'&&mutated('grant-ignores-approved-sibling')) return false;
+      const c=JSON.parse(row.json).change;
+      if (c.account!==change.account||c.operation!==change.operation||without(c)!==mine||jcsTotal(requestArguments(c))===own) return false;
+      if (undecided) return true;
+      if (row.status==='consumed') {const recorded=this.core.outcomeByJti('server',row.id);return !recorded||this.core.outcomeUnsettled(recorded);}
+      return this.lockRunning(row.context?this.contextOf(row.context):row);
+    });
+  }
+  // Whether the time of a pending or an approved record still runs: a pending one until it
+  // expires, an approved one while its approval passes the time checks, and for a covered
+  // operation no longer than its context (S27, S67).
+  stillOpen(row) {
+    const now=this.core.now();
+    // Off: open-sibling-judged-by-approval-alone.
+    if ((row.status==='pending'||(row.context&&!mutated('open-sibling-judged-by-approval-alone')))&&row.expires<=now) return false;
+    return row.status==='pending'||!this.lapsed(JSON.parse(row.claims));
   }
   earlierRequests(change) {
     // Reuse the existing sibling lookup and its Off hook for default pages too.
@@ -949,8 +1146,9 @@ export class ServerIssued {
           const recorded=this.core.outcomeByJti('server',row.id);
           const key=row.context?this.contextOf(row.context)?.request_key:undefined;
           // The outcome is recorded as unknown from the moment of consumption; while this
-          // instance knows the execution is running, the page says so (S69(5)).
-          item.outcome=this.core.inFlight.has(key!==undefined?'rk:'+key:'server:'+row.id)?'in_progress':recorded?.outcome ?? 'unknown';
+          // instance knows the execution is running, the page says so (S69(5)). The outcome
+          // of an entry that is not known is told as well (S69(3)).
+          item.outcome=this.core.inFlight.has(key!==undefined?'rk:'+key:'server:'+row.id)?'in_progress':this.core.outcomeUnsettled(recorded)?'unknown':recorded?.outcome ?? 'unknown';
           if (recorded?.at!==undefined) item.at=recorded.at;
         }
         out.push(item);
@@ -968,6 +1166,10 @@ export class ServerIssued {
     if (!named || !this.db.prepare('SELECT 1 FROM page_decisions WHERE record=?').get(named.id)) return undefined;
     if (named.status==='pending' || named.status==='granted') return named; // a grant was made on it
     if (named.status!=='approved') return undefined; // stale, expired or superseded: the request changed (S70)
+    // S28(4), S66: where a setting stops the operation, that closes the approval before any setting
+    // is asked whether it lapsed; the decision, or the outcome of the record, then says so.
+    // Off: approval-lapses-before-closing.
+    if (!mutated('approval-lapses-before-closing') && this.closeWhereStopped(JSON.parse(named.json).change.operation,'mode-off-decision-recorded')) return named;
     let claims; try { claims=JSON.parse(named.claims); } catch { return undefined; }
     return claims && !(this.lapsed(claims) && !mutated('covered-expired-approval-refused')) ? named : undefined;
   }
@@ -984,8 +1186,18 @@ export class ServerIssued {
   decideNamed(token,recordId,person,act) {
     const ctx=this.contextOf(token);
     if (!ctx) throw Error('expired');
+    // S28(4), S66: a decision is a step that closes the operation's records, whatever it is then
+    // answered. Off: named-decision-leaves-open; approval-lapses-before-closing removes it here too.
+    const last=this.db.prepare('SELECT json FROM pending WHERE context=? ORDER BY rowid DESC LIMIT 1').get(token),held=last&&this.stored(last.json);
+    if (last && !held) throw Error('expired'); // S58: a request that cannot be read back
+    const stopped=held && !mutated('named-decision-leaves-open') && !mutated('approval-lapses-before-closing') && this.closeWhereStopped(held.change.operation,'mode-off-decision-recorded');
+    // S50: a denial, or a grant that was used since, posted again returns its first result; the
+    // context is closed by then. Off: closed-context-refuses-repeat.
+    const repeated=recordId&&!mutated('closed-context-refuses-repeat')?this.db.prepare("SELECT status FROM pending WHERE id=? AND context=? AND id IN (SELECT record FROM page_decisions)").get(recordId,token):undefined;
+    if ((ctx.status==='denied'&&repeated?.status==='denied')||(ctx.status==='consumed'&&repeated?.status==='granted')) return act(recordId);
     if (ctx.status==='consumed') throw Error('expired or consumed');
     if (['denied','cancelled'].includes(ctx.status)) throw Error('expired or decided');
+    if (stopped) throw Error('expired or consumed');
     // S68(4) (finding 9): "S50's rule for a repeated decision applies first." A record
     // of this context that carries a recorded decision takes the posted decision under
     // S50 (the same decision returns the first result, another one is refused), also
@@ -995,8 +1207,8 @@ export class ServerIssued {
     const latest=open?undefined:this.db.prepare("SELECT id,status,claims FROM pending WHERE context=? AND status IN ('approved','granted') ORDER BY rowid DESC LIMIT 1").get(token);
     // S67 (finding 8): an approval that expired unused takes no decision; the page
     // shows what the context holds now.
-    const lapsedLatest=latest?.status==='approved' && !mutated('covered-expired-approval-refused') && (()=>{ try { return this.lapsed(JSON.parse(latest.claims)); } catch { return false; } })();
-    if (lapsedLatest) throw Error('request changed');
+    let claims; if (latest?.status==='approved' && !mutated('covered-expired-approval-refused')) try { claims=JSON.parse(latest.claims); } catch {}
+    if (claims && this.lapsed(claims)) throw Error('request changed');
     const current=open?.id ?? latest?.id;
     if (!current || current!==recordId) throw Error('request changed');
     return act(recordId);

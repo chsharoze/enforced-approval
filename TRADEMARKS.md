@@ -27,7 +27,7 @@ that description of fair use. It is not legal advice.
   "Enforced Approval".
 - **A product, a company or a domain.** Do not use "Enforced Approval" as, or as the leading part of,
   the name of a product, a service, an organization or a domain. "Example Gateway, which implements
-  Enforced Approval Draft 0.3" is fine. "Enforced Approval Gateway" is not.
+  Enforced Approval Draft 0.4" is fine. "Enforced Approval Gateway" is not.
 
 ## What you may not suggest
 

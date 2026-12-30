@@ -18,6 +18,12 @@ export const OPERATION_NAMES={'mcp:tools/call:manage_records':'Update records','
 export const SELECTOR_NAMES={objectType:'Object type',action:'Action',filter:'Filter'};
 export const FIELD_NAMES={owner:'Owner',lifecycle_stage:'Lifecycle stage',notes:'Notes',email:'Email',phone:'Phone',company:'Company'};
 export const tidyName=s=>String(s).split(/[\s/_-]+/).filter(Boolean).map(w=>w[0].toUpperCase()+w.slice(1)).join(' ');
-export const operationName=op=>OPERATION_NAMES[op]??tidyName(String(op).split(':').at(-1));
-export const selectorName=key=>SELECTOR_NAMES[key]??tidyName(key);
-export const fieldName=path=>{const decoded=String(path).replace(/^\//,'').split('/').map(p=>p.replaceAll('~1','/').replaceAll('~0','~')).join('/');return FIELD_NAMES[decoded]??tidyName(decoded);};
+// A name from a request, such as `constructor`, is looked up among a table's own entries only.
+// Off: inherited-name-shown.
+const entry=(names,key)=>Object.hasOwn(names,key)||process.env.VA_MUTATE==='inherited-name-shown'?names[key]:undefined;
+// An operation of the HTTP mapping is headed with its method and its whole request target: an ending
+// that looks like a tool's name says nothing about the write. Off: http-heading-from-its-ending.
+const httpName=op=>process.env.VA_MUTATE==='http-heading-from-its-ending'?undefined:/^http:(.*)$/s.exec(op)?.[1];
+export const operationName=op=>entry(OPERATION_NAMES,op)??httpName(op)??tidyName(String(op).split(':').at(-1));
+export const selectorName=key=>entry(SELECTOR_NAMES,key)??tidyName(key);
+export const fieldName=path=>{const decoded=String(path).replace(/^\//,'').split('/').map(p=>p.replaceAll('~1','/').replaceAll('~0','~')).join('/');return entry(FIELD_NAMES,decoded)??tidyName(decoded);};

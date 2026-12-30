@@ -14,7 +14,7 @@
 // for it); the only members ever taken out are the operation's approval fields (S2), and
 // those are taken out in one place, changeObject().
 import { jcs, object, parseJSON } from './json.mjs';
-import { actionFor } from './core.mjs';
+import { actionFor, derivedMembers, toolOf } from './fields.mjs';
 const mutated = name => process.env.VA_MUTATE === name;
 // S3/S48: an invalid_input refusal says what kind of input was refused.
 export const INPUT_KINDS = {
@@ -37,14 +37,15 @@ export const APPROVAL_FIELDS = ['/confirmation', '/approval_receipt'];
 const BAD_IDENTIFIER = 'A record identifier in the request is missing or is not a string, so the change was refused.';
 // The per-operation schema: the types of the members each operation documents. A member
 // outside it is kept (see above); a documented member of the wrong type is refused.
-const isCopy = operation => /:copy_record_owner$/.test(operation ?? '');
 function schemaFault(operation, args) {
+  const tool = toolOf(operation), action = actionFor(operation, args);
   // S65: whether a record identifier in the request is a string follows from the
   // request, not from record state.
   if (!mutated('nonstring-identifier-accepted')) {
-    const entries = args.records !== undefined ? args.records : (args.id !== undefined ? [{ id: args.id }] : undefined);
-    if (entries !== undefined && (!Array.isArray(entries) || entries.some(e => !e || typeof e !== 'object' || typeof e.id !== 'string'))) return BAD_IDENTIFIER;
-    if (isCopy(operation) && (typeof args.source !== 'string' || typeof args.target !== 'string')) return BAD_IDENTIFIER;
+    const entries = args.records ?? [];
+    if (args.records === null || !Array.isArray(entries) || entries.some(e => !e || typeof e !== 'object' || typeof e.id !== 'string')) return BAD_IDENTIFIER;
+    if (args.id !== undefined && typeof args.id !== 'string') return BAD_IDENTIFIER;
+    if (tool === 'copy' && (typeof args.source !== 'string' || typeof args.target !== 'string')) return BAD_IDENTIFIER;
   }
   // S65: an entry's properties, when the entry has them, must be an object.
   if (!mutated('null-properties-accepted')) {
@@ -52,6 +53,37 @@ function schemaFault(operation, args) {
     if (Array.isArray(entries) && entries.some(e => e && typeof e === 'object' && Object.hasOwn(e, 'properties') && !object(e.properties)))
       return 'A record entry has properties that are not an object, so the change was refused.';
   }
+  // S3, S72: a filter, a set or a group of properties that is not an object names no field a
+  // check could ask about.
+  if (!mutated('non-object-member-accepted')) for (const name of ['filter', 'set', 'properties'])
+    if (Object.hasOwn(args, name) && !object(args[name])) return `The argument ${name} is not an object, so the change was refused.`;
+  // S4, S47: the members that say what is written. Without one of them the checks and the page
+  // would have no record, field or object type to ask about or show, and the system of record
+  // would be left to decide what the write does. A write that sets no field on purpose states
+  // an empty group. A tool this server does not know documents only its record entries.
+  // Off: member-of-write-not-required.
+  if (!mutated('member-of-write-not-required')) {
+    if (tool && typeof args.objectType !== 'string') return 'The argument objectType is missing or is not a string, so the change was refused.';
+    if (tool === 'query' && !Object.hasOwn(args, 'set')) return 'The argument set is missing, so the change was refused.';
+    // The filter says which records a query writes: without one it would be every record of the
+    // type. Off: query-filter-not-required.
+    if (tool === 'query' && !Object.hasOwn(args, 'filter') && !mutated('query-filter-not-required')) return 'The argument filter is missing, so the change was refused.';
+    // The creates that writes() (fields.mjs) takes from the top level. Off: create-properties-not-required.
+    if (action === 'create' && (tool === 'create' || args.records === undefined) && !Object.hasOwn(args, 'properties') && !mutated('create-properties-not-required'))
+      return 'The argument properties is missing, so the change was refused.';
+    if (args.records === undefined && (tool === 'delete' || (['manage', 'http'].includes(tool) && action !== 'create'))) return 'The argument records is missing, so the change was refused.';
+    if (action !== 'delete' && !['query', 'copy', 'create'].includes(tool) && Array.isArray(args.records) && args.records.some(e => object(e) && !Object.hasOwn(e, 'properties')))
+      return 'A record entry has no properties, so the change was refused.';
+  }
+  // S4: a create by the HTTP mapping gives its record at the top level (`id`, `properties`) or in
+  // `records`. writes() would take one of the two and leave out the other, so a request with both
+  // does not say what it writes. Off: create-in-two-forms-accepted.
+  if (tool === 'http' && action === 'create' && args.records !== undefined && ['id', 'properties'].some(name => Object.hasOwn(args, name)) && !mutated('create-in-two-forms-accepted'))
+    return 'The create gives a record at the top level and in records, so the change was refused.';
+  // S4, S67: the value a covered operation copies in is the server's to fill in. A request
+  // that gave one would have it replaced, and would have another request key for the same change.
+  if (!mutated('copied-value-from-request')) for (const name of derivedMembers(operation))
+    if (Object.hasOwn(args, name)) return `The server fills in the argument ${name} itself, so the change was refused.`;
   return undefined;
 }
 // shapeRequest(envelope) -> shaped request | invalid input

@@ -29,7 +29,6 @@ import { ELICITATION_BOUND, ServerIssued } from '../src/server-issued.mjs';
 // reason taken from the test's own code. `KNOWN DEFECT` marks a real bookkeeping defect in
 // the server that the check found on the unmodified suite.
 export const EXEMPTIONS = [
-  { test: 33, family: 'chain', reason: 'the test alters and then deletes audit record seq 2 to show the chain check fails' },
   { test: 53, family: 'grant-counter', reason: 'the test sets server_grants.charged to 4 and 5 by SQL to reach the grant limit' },
   { test: 155, family: 'writes', reason: 'the test changes the record with sor.write directly, outside the server, to model another writer' },
   { test: 221, family: 'rows', reason: "the test calls pending.reask directly and sets pending to 'approved' and contexts to 'consumed' by SQL inside reask" },
@@ -37,6 +36,7 @@ export const EXEMPTIONS = [
   { test: 221, family: 'elicitation', reason: 'same: pending.reask is called directly, with no request and so no approval_required refusal' },
   { test: 225, family: 'rows', reason: 'the test sets client_action to NULL and drops the column to model a Draft 0.2 database' },
   { test: 229, family: 'writes', reason: 'the test changes the record with sor.write directly between requests, outside the server' },
+  { test: 'A lapsed approval does not block a new request', family: 'cap', reason: "the test sets the clock back to before the approval, so by time alone the approved record looks as if it were still pending when the next one is created" },
 ];
 
 export const ledgerEnabled = () => process.env.VA_LEDGER !== '0';

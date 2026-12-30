@@ -8,13 +8,22 @@ This is a draft specification for servers that write to a system of record on be
 The server refuses a guarded write unless a person, a grant or a policy approved that exact change.
 The check runs on the server, so it holds even when the client does not ask anyone.
 The release has the specification, conformance tests, test vectors and a sandbox server.
-Draft 0.3, dated 2026-12-07. Author: Sharoze Iftikhar.
+Draft 0.4, dated 2026-12-30. Author: Sharoze Iftikhar.
 
-Draft 0.3 replaces Draft 0.2. Draft 0.2 stays published as it was released. Draft 0.3 changes how the
-server-issued profile works with clients on MCP, and consumption now checks the state of the approval
-again inside its transaction. It changes no change hash, adds no error value and removes no member.
-`SECURITY.md` lists defects of the Draft 0.2 sandbox that Draft 0.3 corrects. See also the "Changes
-from Draft 0.2" section of `core.md`.
+Draft 0.4 replaces Draft 0.3. Draft 0.3 stays published as it was released. The main changes:
+
+- Where the system of record cannot make a write conditional on the state that was approved, a covered
+  operation is refused, unless an administrator offers that operation in the "checked, not atomic"
+  mode (S28).
+- A write whose outcome is unknown is never sent again (S25). Draft 0.3 permitted a repeat in one case.
+- The checks, grant matching, the approval page and the write take the records, the fields and the kind
+  of write from the same arguments (S4).
+- While no setting can be read at all, every guarded request is refused (S81).
+
+Draft 0.4 changes no change hash and adds no error value. It removes one member of a result,
+`sent_again`, with the repeat it reported. `SECURITY.md` has a notice
+for the Draft 0.2 and Draft 0.3 reference sandbox. See also the "Changes from Draft 0.3" section of
+`core.md`.
 
 > **The sandbox is a test harness, not a product.** Its sign-in accepts a typed test name, its data is
 > synthetic and its key is public test material. Do not put it in front of a real system or real data.
@@ -87,11 +96,12 @@ consumption at the write.
 | Part | Specified | Implemented | Tested, and by what |
 |---|---|---|---|
 | Change hash (`v` 2) | Yes | One public implementation: the sandbox's | 14 test vectors, generated and checked by the sandbox. The independent second implementation recorded for Draft 0.1 has not been repeated for `v` 2 |
-| Server-issued approval, operations that are not covered | Yes | One sandbox server | Tests 1 to 286 of the sandbox's run: 283 pass, 3 not automated (2 need several server instances, 1 a real browser), 0 fail, 0 not implemented, all against a single server instance. These are conformance tests 1 to 146, 190 to 199 and 220 to 286, and the sandbox's own tests 147 to 189 and 200 to 219. Six end-to-end suites also pass. The final Draft 0.3 sandbox has not been run live in a client (see the next row); the Draft 0.1 sandbox was, in two clients of one client family |
+| Server-issued approval, operations that are not covered | Yes | One sandbox server | The sandbox's run has 308 tests: 305 pass, 3 not automated (tests 6 and 39 need several server instances, test 62 a real browser), 0 fail, 0 not implemented, all against a single server instance. These are conformance tests 1 to 146, 190 to 199, 220 to 295, 298 to 300, 310, 312 and 330 to 337, and the sandbox's own tests 147 to 189 and 200 to 219. Six end-to-end suites also pass: guard 8 of 8, http 74 of 74, nondisclosure 267 of 267, origin 4 of 4, sdk-client 12 of 12 and server-issued 80 of 80. These runs were made on Linux with Node 24.19, on one machine. The final Draft 0.4 sandbox has not been run live in a client; the Draft 0.1 sandbox was, in two clients of one client family |
 | Covered operations (experimental) | Yes | Same sandbox | The conformance tests that exercise covered operations pass, run with covered operations turned on. See Section 12 of `core.md` |
 | Settings registry and deployment record (S81 to S89), S90 | Yes | Same sandbox | Conformance tests 190 to 199 pass. The `partial` outcome is covered by conformance test 47 |
 | Grants and approval pages | Yes | Same sandbox | The conformance tests that exercise grants and approval pages pass. Not run live under Draft 0.2 |
 | Draft 0.3 changes (see "Changes from Draft 0.2" in `core.md`) | Yes | Same sandbox | Conformance tests 220 to 286 pass. The client-facing changes were exercised on one MCP client during development, on an earlier state of the draft, and were not run again on the final text |
+| Draft 0.4 changes (see "Changes from Draft 0.3" in `core.md`) | Yes | Same sandbox, except S75 and S89, and with one limit on S28(2) that `sandbox/README.md` states | Conformance tests 287 to 295, 298 to 300, 310, 312 and 330 to 337 pass. The cases of test 301 are inside other tests. Test 318 is not automated and is not in the run, because the sandbox has no sign-in by a proxy. Not run live in a client |
 | HTTP mapping | Yes | Same sandbox | Conformance tests 10, 20 and 31 pass over the in-process mapping and over loopback on one machine, never from an independent client |
 | Signed receipts (experimental) | Yes | Same sandbox | Conformance tests 8 to 39 pass on one machine, never from an independent client |
 
@@ -109,11 +119,11 @@ several server instances (S13) has not been tested.
 The author maintains additional internal test suites.
 
 What is NOT done:
-- No live run of the final Draft 0.3 text in any client. The client-facing changes of Draft 0.3
+- No live run of the final Draft 0.4 text in any client. The client-facing changes of Draft 0.3
   (bounded URL elicitation, the approval link in every `approval_required` message, `client_action`
   and `approval_stands`, and a client `cancel` that is no longer a decision) were exercised on one MCP
-  client during development, on an earlier state of the draft. They were not run again on the final
-  text.
+  client during the development of Draft 0.3, on an earlier state of that draft. They were not run
+  again on its final text or on Draft 0.4.
 - No independent server implementation.
 - No human security review.
 - No test with more than one server instance sharing a store.
@@ -157,7 +167,7 @@ Its specification is at https://doi.org/10.5281/zenodo.24973891.
 Open an issue in this repository. Say which document and which requirement or test number you mean.
 
 ## How to cite
-Sharoze Iftikhar. Enforced Approval: Server-side approval of exact agent actions. Draft 0.3, 2026.
+Sharoze Iftikhar. Enforced Approval: Server-side approval of exact agent actions. Draft 0.4, 2026.
 Zenodo. https://doi.org/10.5281/zenodo.24379987
 
 That DOI always points to the latest archived version.

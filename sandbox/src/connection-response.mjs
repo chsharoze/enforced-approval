@@ -11,7 +11,7 @@ export function approvedWindowEnd(record,context,tightenedPendingEnd) {
   return context?.expires??Math.max(tightenedPendingEnd??record.expires,claims.exp);
 }
 
-export function responseDecision({action,covered,context,record,now,locked=false,retry=0,standing=false,prepared,cancelVoids=false,replaceAction=false,showApproval=false,followDisplay=false,omitLockedAction=false}) {
+export function responseDecision({usableUntil=0,action,covered,context,record,now,locked=false,retry=0,standing=false,prepared,cancelVoids=false,replaceAction=false,showApproval=false,followDisplay=false,omitLockedAction=false}) {
   const owner=context??record,storedAction=owner?.client_action;
   const refuse=(code,extra={})=>({code,...extra});
   const cancelled=(client,stands=false,after=0,effect)=>refuse('approval_cancelled',{client,stands,retry:after,effect});
@@ -33,6 +33,8 @@ export function responseDecision({action,covered,context,record,now,locked=false
   if(action==='decline'||cancelVoids) {
     if(covered&&context?.status!=='open')return cancelled(action);
     let end=record?.status==='pending' ? context?.expires??record.expires : approvedWindowEnd(record,context);
+    // Past that window the approval can still be used until `usableUntil`, within the skew.
+    if(end<=now&&action==='decline')end=usableUntil;
     if(action==='decline'&&record) {
       // Off: let the displayed or housekeeping status decide whether an approval can be declined.
       if(mutated('decline-follows-record-status')&&!['pending','approved'].includes(record.status))end=0;

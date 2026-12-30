@@ -469,14 +469,22 @@ export function cases({helpers:{setup,req,ask,browser},call,A,P,admin,sdk}) {
         assert.equal(f.count(),0,'recorded refusals send no write');
       }
 
-      for(const code of ['selection_limit','approver_not_authorized','approval_expired']) {
-        const f=setup({preconditions:code!=='approval_expired',selectionLimit:1}),r=req(f,'no-other-link-224'),id=ask(f,r),url=f.pending.baseURL+'/approve/'+id;
+      for(const code of ['selection_limit','approver_not_authorized']) {
+        const f=setup({preconditions:true,selectionLimit:1}),r=req(f,'no-other-link-224'),id=ask(f,r),url=f.pending.baseURL+'/approve/'+id;
         let request=r;
         if(code==='selection_limit') {f.sor.seed(A,'rec-LIMIT-224',{});request={...r,operation:QUERY,args:{objectType:'contact',filter:{},set:{owner:'limit'}}};}
         if(code==='approver_not_authorized')f.core.admin(admin,'settings',{operationTypes:{[r.operation]:[]}});
-        if(code==='approval_expired') {await decide(f,url,'approve');f.time(JSON.parse(f.pending.get(id).claims).exp);}
         withoutLink(mcpResult(call(f,request)),code,code,url);
       }
+      // S27: the request after an approval lapsed is an ordinary approval_required refusal,
+      // so it carries and states a link, that of the new pending record.
+      const lapsed=setup(),lapsedReq=req(lapsed,'lapsed-link-224'),lapsedId=ask(lapsed,lapsedReq),lapsedURL=lapsed.pending.baseURL+'/approve/'+lapsedId;
+      await decide(lapsed,lapsedURL,'approve');lapsed.time(JSON.parse(lapsed.pending.get(lapsedId).claims).exp);
+      await sdk(lapsed,'server',async c=>{
+        const body=withLink(await manual(c,lapsedReq),undefined,'after the approval lapsed');
+        assert.notEqual(body.approval_url,lapsedURL,'the refusal after a lapsed approval has the link of a new pending record');
+        assert(!body.message.includes(lapsedURL),'the message does not give the link of the lapsed approval');
+      },{},envFor(lapsed));
       const unavailable=setup(),unavailableReq=req(unavailable,'unavailable-link-224');
       await sdk(unavailable,'server',async c=>{
         const first=await elicited(c,unavailableReq);await decide(unavailable,first.url,'approve');
@@ -929,7 +937,8 @@ export function cases({helpers:{setup,req,ask,browser},call,A,P,admin,sdk}) {
           assert.doesNotMatch(out.message,/newest standing grant has expired/i,'cancel also suppresses the grant reason');assert.equal(f.count(),0);
         }])
       ]);
-      // F3: even an idempotent system of record must receive no resend on a veto.
+      // F3: a veto on a consumed change sends nothing, also to a system of record that
+      // would treat a repeat as the same write (S25, S30).
       for(const covered of [true,false]) for(const action of ['cancel','decline']) for(const idempotent of [true,false]) {
         const f=setup({preconditions:covered}),r=req(f,`unknown-veto-227-${action}-${idempotent}`),id=ask(f,r);
         f.sor.idempotent=idempotent;
@@ -942,7 +951,6 @@ export function cases({helpers:{setup,req,ask,browser},call,A,P,admin,sdk}) {
         assert.equal(sends,0,`${covered}/${action}/${idempotent}: the veto sends no write, including an idempotent repeat`);
         assert.equal(out.result?.recorded_outcome?.outcome,'unknown','a consumed veto returns the recorded unknown outcome');
         assert.equal(out.result.recorded_outcome.sent_now,false);
-        assert(!out.result.recorded_outcome.sent_again,'the veto never reports a resend');
         assert.equal(f.sor.reads(),reads,'the recorded answer reads no record state');
         assert.equal(f.count(),1);
       }
@@ -1275,7 +1283,6 @@ export function cases({helpers:{setup,req,ask,browser},call,A,P,admin,sdk}) {
           if(state==='denied')return {error:'approval_denied',retry:'lock',reads:covered?0:1,noStore:true};
           if(state==='cancelled')return {error:'approval_cancelled',client:'decline',stands:false,retry:'lock',reads:covered?0:1,noStore:true};
           if(state==='approved'||state==='granted'||state.endsWith('-grant'))return {run:true,reads:1};
-          if((state==='approved-expired'||state==='tightened')&&!covered)return {error:'approval_expired',reads:1,noStore:true};
           return {error:'approval_required',change:!covered||reader,hash:!covered||reader,url:true,reads:1,newPending:state!=='pending'&&state!=='open-superseded',noStore:state==='pending'&&!['identifier-merged'].includes(arguments[0])||state==='open-superseded'};
         }
         function assertMembers(out,e,covered,reader,state,action,label,f) {
@@ -1327,7 +1334,7 @@ export function cases({helpers:{setup,req,ask,browser},call,A,P,admin,sdk}) {
           }
           if(approval.error==='approval_denied')assert(approval.retry_after>0&&approval.retry_after<=3600,label+': denial lock');
           const wantsChange=required&&!covered||required&&covered&&reader&&!e.contextCancel;
-          const wantsHash=!covered&&approval.error!=='permission_denied'||(required||['approval_expired','approval_limit_reached'].includes(approval.error))&&covered&&reader&&!e.contextCancel;
+          const wantsHash=!covered&&approval.error!=='permission_denied'||(required||approval.error==='approval_limit_reached')&&covered&&reader&&!e.contextCancel;
           assert.equal(Object.hasOwn(approval,'change'),wantsChange,label+': change visibility');
           assert.equal(Object.hasOwn(approval,'change_hash'),wantsHash,label+': change_hash visibility');
         }
@@ -1417,6 +1424,11 @@ export function cases({helpers:{setup,req,ask,browser},call,A,P,admin,sdk}) {
                   }
                 }
                 if(e.newPending)assert(f.core.db.prepare("SELECT 1 FROM pending WHERE status='pending'").get(),label+': a fresh pending record exists');
+                // S27: the new pending record replaces the approval that failed a time check.
+                if(e.newPending&&!covered&&['approved-expired','tightened'].includes(state)) {
+                  assert.notEqual(f.pending.get(initial.id)?.status,'approved',label+': the lapsed approval is replaced');
+                  assert.equal(f.core.db.prepare("SELECT count(*) n FROM pending WHERE status='pending'").get().n,1,label+': exactly one pending record');
+                }
               } finally {
                 // Each cell owns its fixture. Release SQLite's caches before the next
                 // one; the runner still removes every fixture directory at test end.
@@ -1600,6 +1612,15 @@ export function cases({helpers:{setup,req,ask,browser},call,A,P,admin,sdk}) {
         assert.match(page,/write is still being carried out/,'a running default write is shown as in progress');
         assert.doesNotMatch(page,/outcome of that earlier write is not known/,'a running default write is not shown as unknown');
       }],
+      // S50: the page of the approval itself, or of the grant, describes the state when viewed.
+      ...[false,true].flatMap(covered=>['approve','grant'].map(decision=>['the page of a running write, '+decision+(covered?', covered':''),async()=>{
+        const f=setup({preconditions:covered}),r=req(f,'running-page-228'),id=ask(f,r),b=browser(f);await b.login();await b.show(id);
+        const recordId=f.core.db.prepare('SELECT id FROM pending').get().id;
+        assert.equal((await b.decide(id,decision,decision==='grant'?{max_records:5,expires:f.now()+500}:{})).status,200);
+        const pages=[];f.sor.inject('after-consume',()=>{for(const link of new Set([id,recordId]))pages.push(outcomePage(f.pending.outcome(link)));});
+        assert(call(f,r).ok);assert(pages.length,'fixture: the page was shown while the write ran');
+        for(const page of pages) {assert.match(page,/still being carried out/,'a running write is shown as in progress');assert.doesNotMatch(page,/not known whether/,'a running write is not shown as unknown');}
+      }])),
       ['C9 recorded wording',async()=>{
         const f=setup(),r=req(f,'wording-228'),id=ask(f,r);await decide(f,f.pending.baseURL+'/approve/'+id,'approve');call(f,r);
         assert.match(call(f,r).result.recorded_outcome.message,/new value of the change_tag argument/,'default replay directs a new distinguishing value');
@@ -1647,6 +1668,15 @@ export function cases({helpers:{setup,req,ask,browser},call,A,P,admin,sdk}) {
     const g=setup(),gr=req(g,'grant-tag-228'),gwrites=observeWrites(g),seed=tagged(gr,'grant-seed-228');
     const gid=ask(g,seed),gb=browser(g);await gb.login();const page=await gb.show(gid);
     assert.equal(page.status,200,page.body);assert.match(page.body,/Create standing grant/,'a tagged request still offers a grant');
+    // S33, S69(4): the form of the grant says what the argument means for it, only where the
+    // operation accepts the argument and a grant is offered. Off: grant-form-silent-on-change-tag.
+    const SAYS=/<section><h2>Grant future changes<\/h2>.*Requests that differ only in the change tag \(change_tag\) are separate changes: each one that runs under this grant is charged to it\..*<\/section>/s;
+    assert.match(page.body,SAYS,'the form says that each request is charged');
+    const form=g.pending.page(gid,{id:'test-person',authenticated:true}),pageOf=d=>approvalPage({...d,now:g.now()},'csrf-228'),plain='mcp:tools/call:run_cleanup';
+    assert.match(pageOf(form),SAYS);
+    const other=pageOf({...form,change:{...form.change,operation:plain},grantOffer:{...form.grantOffer,operation:plain}});
+    assert.match(other,/Create standing grant/,'fixture: a grant is offered');assert.doesNotMatch(other,/differ only in the change tag/,'an operation without the argument');
+    assert.doesNotMatch(pageOf({...form,grantOffer:undefined}),/differ only in the change tag/,'no grant is offered');
     assert.equal((await gb.decide(gid,'grant',{max_records:5,expires:g.now()+500,shape:'these_records'})).status,200);
     const grantId=g.core.db.prepare('SELECT id FROM server_grants').get().id;
     const terms=g.pending.grants.get(grantId);
@@ -1701,8 +1731,9 @@ export function cases({helpers:{setup,req,ask,browser},call,A,P,admin,sdk}) {
   });
   // 229. S80: only knowledge of that execution can settle its unknown outcome.
   tests.push(async function unknownOutcomeIsNotDecidedByRecordState() {
-    for(const reader of [true,false]) {
+    for(const reader of [true,false])for(const idempotent of [false,true]) {
       const f=setup(),r=req(f,'lost-outcome-229');
+      f.sor.idempotent=idempotent; // S25: no repeat is sent, also where it would be accepted
       if(!reader)f.sor.permission(A,P,r.operation,false,true);
       const hash=f.core.prepare(r).change_hash,id=ask(f,r);
       await decide(f,f.pending.baseURL+'/approve/'+id,'approve');
@@ -1714,8 +1745,12 @@ export function cases({helpers:{setup,req,ask,browser},call,A,P,admin,sdk}) {
       let previous;
       for(const owner of ['lost-outcome-229','another-path-229']) {
         f.sor.write(A,[{id:'rec-EXAMPLE-42',properties:{owner}}],'update','contact');
-        const count=f.count(),out=call(f,r),mark=out.result?.recorded_outcome;
+        const count=f.count(),write=f.sor.write;let sends=0;
+        f.sor.write=(...given)=>{sends++;return write.apply(f.sor,given);};
+        const out=call(f,r),mark=out.result?.recorded_outcome;
+        f.sor.write=write;
         assert(out.ok,JSON.stringify(out));
+        assert.equal(sends,0,'the identical request sends nothing: idempotent='+idempotent);
         assert.equal(mark?.outcome,'unknown','later record state cannot decide the unknown outcome: '+owner);
         assert.equal(mark.sent_now,false);assert.match(mark.message,/not known/);assert.match(mark.message,/Nothing was sent now/);
         assert(!Object.hasOwn(out.result,'changed'),'an unknown outcome claims no changed count');
@@ -1752,6 +1787,16 @@ export function cases({helpers:{setup,req,ask,browser},call,A,P,admin,sdk}) {
         f.time(f.pending.get(id).expires+1);f.pending.cleanup();
         assert.equal(call(f,r).result?.recorded_outcome?.outcome,'unknown');
         assert.equal(f.pending.get(id)?.status,'consumed','cleanup keeps the pending-table row supplying the replayed unknown notice');
+      }],
+      // S69(4): the argument belongs to every request target of the HTTP mapping, not only the
+      // plain one. Off: default-unknown-http-tag-hint-missing.
+      ['C9 unknown wording, another target of the HTTP mapping',async()=>{
+        const f=setup(),operation='http:PATCH:/records?view=230',r={...req(f,'wording-http-230'),operation};
+        for(const who of [r.principal,'test-person'])f.sor.permission(r.account,who,operation);
+        const id=ask(f,r);await decide(f,f.pending.baseURL+'/approve/'+id,'approve');
+        f.sor.inject('after-write',()=>{throw Error('lost');});
+        assert.match(call(f,r).result.message,/new value of the change_tag argument/);
+        assert.match(call(f,r).result.recorded_outcome.message,/new value of the change_tag argument/);
       }],
       ['C9 unknown wording',async()=>{
         const f=setup(),r=req(f,'wording-230'),id=ask(f,r);await decide(f,f.pending.baseURL+'/approve/'+id,'approve');

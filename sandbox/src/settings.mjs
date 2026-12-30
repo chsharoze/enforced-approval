@@ -18,7 +18,8 @@
 //   * binding      a setting marked `effect` changes what the write does or who may
 //                  approve. Its value is bound into every approval record as `effect_hash`,
 //                  and an approval whose effect hash no longer matches is no approval.
-//   * audit        Core.admin records who changed what, with the old and new values.
+//   * audit        Core.admin records who changed what, with the old and new values; of the
+//                  state key, a secret, only that it changed (recordedValue).
 //   * visibility   the deployment record prints the values in force; the agent sees only
 //                  what the wire already carries.
 import { hash, jcs } from './json.mjs';
@@ -121,6 +122,15 @@ export const REGISTRY = [
     effect: true,
     check: v => ['permission', 'named', 'administrators'].includes(v) || 'must be permission, named or administrators',
   },
+  {
+    // The hard limit that depends on the system of record (only operations whose write it
+    // cannot make conditional) is checked where that is known, in Core.
+    name: 'checked_not_atomic_operations', key: 'checkedNotAtomicOperations',
+    requirement: 'S28, S29: the operations offered in the checked, not atomic mode; a covered operation whose write the system of record cannot make conditional is refused unless it is listed',
+    kind: 'operations', default: Object.freeze([]), looser: 'adding an operation',
+    check: v => Array.isArray(v) && v.length <= 100 && new Set(v).size === v.length && v.every(o => typeof o === 'string' && /^(mcp:tools\/call:[A-Za-z0-9_.-]+|http:[A-Z]+:\/\S*)$/.test(o))
+      || 'must be a list of at most 100 different operations, each written as mcp:tools/call:<tool name> or http:<METHOD>:<request target>',
+  },
 ];
 // A further setting the server documents (S87): the deployment record states the principal
 // model in force. It is not one of the seven settings of the core's table.
@@ -148,13 +158,18 @@ export function assertKnown(raw) {
 // retention floor) may be stored as null, which means "not set".
 export const stored = (raw, e) => raw[e.name] !== undefined ? raw[e.name] : raw[e.key];
 const givenValue = (raw, e) => { const v = stored(raw, e); return v === null && e.floor ? undefined : v; };
-// Translate a write in the documented vocabulary into the sandbox's storage keys, so a value
-// given by its canonical name replaces the stored copy of the same setting.
+// Translate the documented vocabulary into the sandbox's storage keys, one member for each
+// setting: the settings given at start, those of an administrator's write, and those a store
+// holds, which an earlier version may have written by the documented name. Were both names
+// left in the store, the older value would hide every later change of the setting.
+// Off: start-name-shadows-later-change.
 export function toStoredKeys(data = {}) {
   const out = { ...data };
-  for (const e of REGISTRY) if (e.name in data) { out[e.key] = data[e.name]; delete out[e.name]; }
+  for (const e of REGISTRY) if (e.name in out) { if (out[e.name] !== undefined) out[e.key] = out[e.name]; delete out[e.name]; }
+  if ('principalModel' in out) { out.principal_model ??= out.principalModel; delete out.principalModel; }
   return out;
 }
+export const oneName = data => process.env.VA_MUTATE === 'start-name-shadows-later-change' ? data : toStoredKeys(data);
 // The values in force and the reason each refused value was refused. A missing value is
 // the default; a computed default (the retention floor) is derived from the values it
 // hangs on, never set separately.
@@ -165,7 +180,7 @@ const BOUNDED = new Set(['max_lifetime_seconds','skew_seconds','grant_charge_lim
 export const registryBounded = name => !(process.env.VA_MUTATE === 'registry-unbounded-value' && BOUNDED.has(name));
 export function resolve(raw = {}) {
   const values = {};
-  for (const e of REGISTRY) { const given = givenValue(raw, e); values[e.name] = given === undefined ? (e.floor ? e.floor(raw) : e.default) : given; }
+  for (const e of REGISTRY) { const given = givenValue(raw, e); values[e.name] = given === undefined ? (e.floor ? e.floor(raw) : e.default) : Array.isArray(given) && !given.length && Array.isArray(e.default) ? e.default : given; }
   // The settings a computed bound hangs on (maxLifetime, skew) are not registry rows, so the
   // checks see the raw configuration as well as the resolved registry values.
   const all = { ...raw, ...values };
@@ -185,6 +200,19 @@ export function resolveStrict(raw = {}) {
   return values;
 }
 export const isSetting = name => NAMES.has(name);
+// What an audit record holds of a setting. The state key is "a secret key held only by the
+// server" (S61), so a record says that it was set, never its value: no hash of it either, since
+// the server cannot tell that a configured key is random, and a hash would confirm a guess. A
+// name nobody documents can be a misspelled one of the state key, so its value is not recorded.
+// Off: state-key-in-change-record, state-key-in-refusal-record, unknown-setting-value-recorded.
+const SECRET = new Set(['stateKey']), UNKNOWN = 'unknown setting, value not shown';
+export const recordedValue = (name, value, off = 'state-key-in-change-record') => value === undefined || value === null ? null
+  : SECRET.has(name) && process.env.VA_MUTATE !== off ? 'secret, not shown' : value;
+export function recordedAttempt(data) {
+  const shown = process.env.VA_MUTATE === 'unknown-setting-value-recorded';
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return shown || data === undefined || data === null ? data ?? null : UNKNOWN;
+  return Object.fromEntries(Object.entries(data).map(([name, value]) => [name, isSetting(name) || shown ? recordedValue(name, value, 'state-key-in-refusal-record') : UNKNOWN]));
+}
 export const canonicalName = name => ALIAS.get(name) ?? name;
 // The registry values under the members the rest of the sandbox reads. A stored value that
 // is out of range is not used: the default applies, so a corrupted store cannot loosen a
@@ -206,7 +234,15 @@ export function storedValues(raw = {}) {
 // the principal model in force. It also states where each setting differs from its default
 // (S89). Its `config_hash` is the base64url SHA-256 of the RFC 8785 serialization of that
 // object; the hash member itself is not part of the object hashed.
-export function deploymentRecord(raw = {}) {
+//
+// S87: "The server MUST keep a deployment record for each account". With an account, the
+// settings kept per account show that account's entry only, still keyed by the account, and
+// the issuers registered for it (S23) are a member where the caller supplies them. Without
+// one, the object is the operator's view of the whole deployment and no account's record.
+export function deploymentRecord(raw = {}, account) {
+  // Off: an account's record shows the entries of every account.
+  const own = map => account === undefined || process.env.VA_MUTATE === 'deployment-record-shows-other-accounts' ? map ?? {}
+    : Object.hasOwn(map ?? {}, account) ? { [account]: map[account] } : {};
   const { values } = resolve(raw);
   // Off: `config_hash` and the record omit two settings in force (the maximum lifetime and
   // the skew), so a change to either leaves the hash the same (killed by test 212).
@@ -217,12 +253,15 @@ export function deploymentRecord(raw = {}) {
     ...(process.env.VA_MUTATE === 'principal-model-omitted' ? {} : { principal_model: principalModel(raw) }),
     audience: raw.audience ?? null,
     preconditions: !!raw.preconditions,
-    approver_types: raw.operationTypes ?? raw.approverTypes ?? [],
-    approvers: raw.approvers ?? {},
-    page_administrators: raw.pageAdministrators ?? {},
-    grant_limits: raw.grantConfig ?? {},
+    // Off: a list for one operation hides the account's own list, and a change to it.
+    ...(process.env.VA_MUTATE === 'deployment-record-merges-approver-types' ? { approver_types: raw.operationTypes ?? raw.approverTypes ?? [] }
+      : { approver_types: raw.approverTypes ?? [], operation_approver_types: raw.operationTypes ?? {} }),
+    approvers: own(raw.approvers),
+    page_administrators: own(raw.pageAdministrators),
+    grant_limits: own(raw.grantConfig),
+    ...(raw.issuers === undefined ? {} : { issuers: raw.issuers }),
     retention_floor_applied_seconds: Math.max(values.retention_floor_seconds ?? 0, values.pending_lifetime_seconds),
-    deviations: Object.fromEntries(REGISTRY.filter(e => values[e.name] !== (e.floor ? e.floor(raw) : e.default)).map(e => [e.name, values[e.name]])),
+    deviations: Object.fromEntries(REGISTRY.filter(e => JSON.stringify(values[e.name]) !== JSON.stringify(e.floor ? e.floor(raw) : e.default)).map(e => [e.name, values[e.name]])),
   };
   return { ...record, config_hash: hash(record) };
 }
@@ -252,6 +291,6 @@ export function effectRecord(raw = {}) {
   };
 }
 export const effectHash = raw => hash(effectRecord(raw));
-export const configHash = raw => deploymentRecord(raw).config_hash;
+export const configHash = (raw, account) => deploymentRecord(raw, account).config_hash;
 // The canonical form the deployment record prints (RFC 8785, RFC 8785 = JCS).
-export const canonicalRecord = raw => jcs(deploymentRecord(raw));
+export const canonicalRecord = (raw, account) => jcs(deploymentRecord(raw, account));

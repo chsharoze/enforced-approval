@@ -1,8 +1,16 @@
 import crypto from 'node:crypto';
-import { hash, jcs } from './json.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { hash, jcs, object } from './json.mjs';
 import { sign } from './receipt.mjs';
 import { ISSUER, mutated } from './core.mjs';
 import { authorize } from './authorize.mjs';
+import { actionFor, recordCount, writes } from './fields.mjs';
+// S47: the arguments that choose the kind of write are selectors, as in ServerGrants.classify().
+// The kind is the one the server's own write has (actionFor), never one the request only states.
+const selectorsOf = change => ({ ...(change.arguments.objectType === undefined ? {} : { objectType:change.arguments.objectType }), action:actionFor(change.operation, change.arguments) });
+// The terms that displayGrant() showed with a kind of write, by the display object it returned. A
+// mark on the object could be copied or written by hand; an entry here cannot.
+const SHOWN = new WeakMap();
 export class Issuer {
   constructor(core) {
     this.core = core; this.db = core.db;
@@ -15,6 +23,7 @@ export class Issuer {
     // I5/Section 5: this issuer implements only change objects of version 2.
     if (change.v !== 2 && !mutated('issuer-accepts-v1')) throw Error('unsupported change object version');
     jcs(change);
+    this.#requireSettings();
     // S66: a covered operation (preconditions or resolved) cannot be approved through
     // an organization's issuer; the current and records members are withdrawn and the
     // issuer holds no key for the S61 hashes, so it could not check them anyway.
@@ -46,12 +55,36 @@ export class Issuer {
   }
   #deny(data,message) {const receipt_id=crypto.randomUUID();this.record(receipt_id,{...data,decision:'denied',decided_at:this.core.now()});throw Object.assign(Error(message),{receipt_id});}
   request() { return {error:'person_action_required'}; }
-  displayGrant(terms) { return {terms:structuredClone(terms),displayed_at:this.core.now()}; }
+  // I3, S47: a grant is made from a change, and its terms record that change's kind of write and
+  // object type, so the person sees them with the other terms. They come from the change alone: a
+  // kind that the terms bring along is left out. The change is one the terms describe.
+  // Off: issuer-grant-kind-from-terms, issuer-grant-from-another-change.
+  // Terms or a change that cannot be read are refused as bad terms are.
+  // Off: issuer-grant-malformed-terms-accepted, issuer-grant-change-without-arguments.
+  displayGrant(terms, change) {
+    if (!object(terms) && !mutated('issuer-grant-malformed-terms-accepted')) throw Error('grant terms');
+    if (change !== undefined && !object(change?.arguments) && !mutated('issuer-grant-change-without-arguments')) throw Error('grant terms');
+    const {selectors:stated,...rest}=structuredClone(terms), selectors=mutated('issuer-grant-kind-from-terms') && stated ? stated : change && selectorsOf(change);
+    if (change && (['principal','audience','account'].some(k=>change[k]!==rest[k]) || !rest.operations?.includes(change.operation)) && !mutated('issuer-grant-from-another-change')) throw Error('grant terms');
+    const display={terms:{...rest,...(selectors ? {selectors} : {})},displayed_at:this.core.now()};
+    if (selectors) SHOWN.set(display,structuredClone(display.terms));
+    return display;
+  }
+  // S81: this issuer runs on the server's settings (the maximum lifetime of a receipt). While
+  // none can be read it decides, records, charges and mints nothing. Every decision but that on
+  // a grant's terms goes through display(). Off: issuer-runs-on-defaults.
+  #requireSettings() { this.core.requireSettings('issuer-runs-on-defaults'); }
   createGrant(display, person, approve) {
+    this.#requireSettings();
     const t=display.terms;
-    // The maker of a grant holds the permission to change each field of its terms.
+    // I3: a kind of write in the terms is the one displayGrant() showed, in the terms it showed.
+    // Off: issuer-grant-trusts-stated-selectors.
+    if ((Object.hasOwn(t,'selectors') || SHOWN.has(display)) && !isDeepStrictEqual(t,SHOWN.get(display)) && !mutated('issuer-grant-trusts-stated-selectors')) throw Error('grant terms');
+    // S33: the maker of a grant holds the permission to change each field of its terms. The
+    // fields are put in every argument that one of its operations writes from.
+    // Off: maker-checked-for-other-arguments.
     const granted = Object.fromEntries((t.fields ?? []).map(f => [f, null]));
-    if (!person?.authenticated || !t.operations.every(operation => authorize(this.core.sor, person, { account:t.account, operation, arguments:{ properties:granted } }, 'grant').allowed)) throw Error('permission_denied');
+    if (!person?.authenticated || !t.operations.every(operation => authorize(this.core.sor, person, { account:t.account, operation, arguments:{ records:[{ properties:granted }], properties:granted, ...(mutated('maker-checked-for-other-arguments') ? {} : { set:granted }) } }, 'grant').allowed)) throw Error('permission_denied');
     if (approve!==true) this.#deny({terms:t,displayed_at:display.displayed_at},'grant denied');
     if (!t.id || !t.fields?.length || !Number.isSafeInteger(t.max_records) || t.max_records < 1 || t.expires <= this.core.now()) throw Error('grant terms');
     const terms = {...t,granted_by:person.id}; this.db.prepare('INSERT INTO issuer_grants VALUES(?,?,0)').run(t.id,jcs(terms));
@@ -60,9 +93,20 @@ export class Issuer {
   underGrant(id, change, proof = {}) {
     this.display(change,proof);
     const row=this.db.prepare('SELECT * FROM issuer_grants WHERE id=?').get(id); if (!row) throw Error('unknown grant'); const t=JSON.parse(row.json);
-    const count=change.resolved?.count ?? change.arguments.records?.length;
-    const fields=Object.keys(change.arguments.set ?? change.arguments.properties ?? Object.assign({},...(change.arguments.records ?? []).map(r=>r.properties)));
-    if (['principal','audience','account'].some(k=>change[k]!==t[k]) || !t.operations.includes(change.operation) || fields.some(f=>!t.fields.includes(f)) || this.core.now()<t.not_before || this.core.now()>=t.expires || count === undefined || row.charged+count>t.max_records) this.#deny({change,grant_id:id,displayed_at:this.core.now()},'grant terms');
+    // Off: issuer-receipt-change-without-arguments.
+    if (!object(change.arguments) && !mutated('issuer-receipt-change-without-arguments')) this.#deny({change,grant_id:id,displayed_at:this.core.now()},'grant terms');
+    const count=recordCount(change);
+    // The fields that are written. Off: issuer-grant-fields-from-another-argument.
+    const a=change.arguments, fields=mutated('issuer-grant-fields-from-another-argument') ? Object.keys(a.set ?? a.properties ?? Object.assign({},...(a.records ?? []).map(r=>r.properties)))
+      : writes(change).flatMap(e=>Object.keys(e.properties ?? {}));
+    // I3, S47: the kind of write and the object type of the grant. A grant that records none, as
+    // one made before they were recorded, covers updates only: its fields limit nothing in a delete.
+    // Off: issuer-grant-ignores-kind-of-write, issuer-grant-ignores-object-type,
+    // issuer-grant-without-kind-covers-any.
+    const of=selectorsOf(change), otherKind=t.selectors
+      ? (of.action!==t.selectors.action && !mutated('issuer-grant-ignores-kind-of-write')) || (of.objectType!==t.selectors.objectType && !mutated('issuer-grant-ignores-object-type'))
+      : of.action!=='update' && !mutated('issuer-grant-without-kind-covers-any');
+    if (otherKind || ['principal','audience','account'].some(k=>change[k]!==t[k]) || !t.operations.includes(change.operation) || fields.some(f=>!t.fields.includes(f)) || this.core.now()<t.not_before || this.core.now()>=t.expires || count === undefined || row.charged+count>t.max_records) this.#deny({change,grant_id:id,displayed_at:this.core.now()},'grant terms');
     // S46 at the issuer: a receipt under a grant is issued only for a write its maker is
     // permitted to make at that moment, on those records.
     if (!authorize(this.core.sor, { id:t.granted_by, authenticated:true }, { account:change.account, operation:change.operation, change, records:proof?.records }, 'grant').allowed) this.#deny({change,grant_id:id,displayed_at:this.core.now()},'grant terms');
@@ -76,7 +120,9 @@ export class Issuer {
   // with `ref` and `hash`". Off: policy-inputs-keyed-object emits the wrong shape.
   registerPolicy(admin, id, version, evaluate, inputs = {}) {
     if (admin !== this.core.adminCredential) throw Error('permission_denied');
-    this.db.prepare('INSERT OR REPLACE INTO policies VALUES(?,?)').run(id,jcs({id,version_hash:hash(version)})); this.policyFunctions.set(id,{evaluate,inputs});
+    const store = () => { this.db.prepare('INSERT OR REPLACE INTO policies VALUES(?,?)').run(id,jcs({id,version_hash:hash(version)})); this.policyFunctions.set(id,{evaluate,inputs}); };
+    // S81: refused, and recorded, while no setting can be read, as every administrator's action is.
+    if (mutated('policy-registered-on-unread-settings')) store(); else this.core.administratorAction('admin:policy',{policy:id},store);
   }
   underPolicy(id, change, proof = {}) {
     this.display(change,proof);

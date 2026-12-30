@@ -75,6 +75,17 @@ try {
     observed(`no-elicitation client: refusal error=${ref(r)?.error}; message carries the link itself: ${String(ref(r)?.message).includes('Approval page: ' + ref(r)?.approval_url)}`);
     check('without URL mode the refusal carries approval_url and the message includes the link (S59)', ref(r)?.error === 'approval_required' && typeof ref(r)?.approval_url === 'string' && ref(r).message.includes('Approval page: ' + ref(r).approval_url));
     check('nothing was written without an approval', count() === before && r.isError === true);
+    // Draft 0.4, S4: what this client receives when a guarded call lacks a member its write
+    // uses. The tool's input schema finds it first; the server's guard hands that answer to
+    // the core, so it reaches the client as a refusal and not as an error of the protocol.
+    const mark = log.length;
+    const lacking = await client.callTool({ name: 'manage_records', arguments: { action: 'update', records: [{ id: 'rec-EXAMPLE-42', properties: { owner: 'sdk-no-object-type' } }] } }).catch(e => ({ thrown: String(e?.message) }));
+    const wire = responseTo(log.slice(mark), toolCalls(log.slice(mark))[0]?.msg.id);
+    observed(`a guarded call without objectType: on the wire the answer is ${wire?.msg.error ? 'a JSON-RPC error' : 'a tool result with isError=' + wire?.msg.result?.isError}; refusal error=${ref(lacking)?.error}; message: ${ref(lacking)?.message}`);
+    check('a guarded call that lacks a member its write uses comes back as a tool result with the refusal invalid_input, not as a protocol error, and nothing is written (S4)', !lacking.thrown && !wire?.msg.error && wire?.msg.result?.isError === true && ref(lacking)?.error === 'invalid_input' && !ref(lacking)?.approval_url && count() === before, JSON.stringify(lacking).slice(0, 240));
+    const empty = await client.callTool({ name: 'manage_records', arguments: { objectType: 'contact', action: 'update', records: [{ id: 'rec-EXAMPLE-43', properties: {} }] } });
+    observed(`an update with an explicit empty group of fields: refusal error=${ref(empty)?.error}; carries a link: ${typeof ref(empty)?.approval_url === 'string'}`);
+    check('an explicit empty group of fields passes the tool schema and asks for approval (S4)', ref(empty)?.error === 'approval_required' && typeof ref(empty)?.approval_url === 'string' && count() === before, JSON.stringify(ref(empty) ?? empty).slice(0, 240));
   }
   // 2 to 5. A client that declares URL-mode elicitation.
   const { client, log } = await connect({ elicitation: { url: {} } });

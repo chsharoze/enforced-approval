@@ -274,7 +274,7 @@
 | 272 | Uncovered decline lock rolls back the grant charge | PASS |  |
 | 273 | Non-state refusals precede record-scoped permission checks | PASS |  |
 | 274 | Stale person approval does not exclude the live grant | PASS |  |
-| 275 | Approval expired refusal carries a plain-words message | PASS |  |
+| 275 | The refusal after a lapsed approval has a message | PASS |  |
 | 276 | Ended covered denial reopens at cap in the same context | PASS |  |
 | 277 | A cancellation raised at consumption does not name the approver in its audit | PASS |  |
 | 278 | A not-covered approval voided by a setting change is closed with that reason | PASS |  |
@@ -286,5 +286,27 @@
 | 284 | A stored approval of a type the account no longer allows is no approval | PASS |  |
 | 285 | A grant does not match where grant is not an allowed type; a cancel does not report a standing approval of a disallowed type | PASS |  |
 | 286 | Tightening the pending lifetime does not break the page of a live approval | PASS |  |
+| 287 | A check before the write that fails | PASS |  |
+| 288 | The bound of the check | PASS |  |
+| 289 | Outcomes where a check stops an entry | PASS |  |
+| 290 | No conditional write, no write by default | PASS |  |
+| 291 | A change after consumption is found | PASS |  |
+| 292 | Two approved changes to one record | PASS |  |
+| 293 | One record named twice | PASS |  |
+| 294 | Disabling the mode closes approvals | PASS |  |
+| 295 | The page says what the check does not find | PASS |  |
+| 298 | Distinguishing argument on a create | PASS |  |
+| 299 | A new value does not pass a denial or an unknown outcome under a grant | PASS |  |
+| 300 | Two identical requests under a grant, not covered | PASS |  |
+| 330 | A lapsed approval does not block a new request | PASS |  |
+| 331 | A `decline` around a lapsed approval | PASS |  |
+| 336 | A tightened pending lifetime and a `decline`, covered | PASS |  |
+| 337 | A tightened pending lifetime ends an approved record's window at the approval's expiry | PASS |  |
+| 310 | The consumption record names the settings the request was verified under | PASS |  |
+| 312 | Grant state is not a setting | PASS |  |
+| 332 | No server-issued approver type: queries, settings and decided contexts | PASS |  |
+| 333 | A disallowed approval closed because the change ran | PASS |  |
+| 334 | The page shows every argument, and different values look different | PASS |  |
+| 335 | `approver_types` is that of the operation | PASS |  |
 
-SUMMARY: PASS=283 FAIL=0 NOT AUTOMATED=3 NOT IMPLEMENTED=0
+SUMMARY: PASS=305 FAIL=0 NOT AUTOMATED=3 NOT IMPLEMENTED=0

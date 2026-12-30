@@ -15,9 +15,11 @@ export function cases({helpers:{setup,req,ask,browser,grant,concurrent},call,A,a
       const k=setup(),parent=req(k);parent.args.records[0].properties={profile:null};const {g:kg}=await grant(k,parent);k.sor.seed(A,'rec-EXAMPLE-42',{profile:{secret:'protected'}});k.sor.fieldPermission(A,person.id,OP,'/profile/secret',false);ask(k,parent);assert.equal(live(k,kg).charged,0);assert.equal(k.count(),0);
     },
     async function oneExecution() {
-      // Draft 0.2 test 69: the replay returns the recorded outcome while the server holds
-      // it (S80), charged once.
+      // Test 69: the server records the outcome and its answer never reaches the client. The
+      // repeat returns the recorded outcome while the server holds it (S80), charged once.
       const f=setup(),r=req(f,'lost-response'),{g}=await grant(f,r);assert(call(f,r).ok);const n=f.count(),charged=live(f,g).charged;
+      assert.equal(f.core.outcomeByHash(f.core.prepare(r).change_hash)?.outcome,'success','the outcome is recorded before the request is sent again');
+      assert.equal(n,1,'one write');assert.equal(charged,1,'the counter is charged once');
       const replay=call(f,r);assert(replay.ok);assert.equal(replay.result.recorded_outcome.outcome,'success');assert.equal(f.count(),n);assert.equal(live(f,g).charged,charged);
       // Draft 0.2 (S69, covered operation): the identical request after consumption is
       // answered with the recorded outcome and is not charged again; a new write to the

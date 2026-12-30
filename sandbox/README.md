@@ -12,11 +12,15 @@ node test/e2e-server-issued.mjs
 node test/e2e-http.mjs
 node test/e2e-origin.mjs
 node test/e2e-nondisclosure.mjs
+node test/e2e-sdk-client.mjs
+node test/e2e-guard.mjs
 ```
-The runner covers 286 cases: 1 to 146 are numbered as in `../CONFORMANCE.md`, 147 to
+The runner covers 308 cases: 1 to 146 are numbered as in `../CONFORMANCE.md`, 147 to
 189 are the sandbox's own (171 to 189 are the milestone 1 items), 190 to 199 are the
-CONFORMANCE.md settings and S90 tests, 200 to 208 are the sandbox's milestone 2 tests, and
-209 to 219 are the release-fix tests, and 220 to 286 are the Draft 0.3 conformance tests.
+CONFORMANCE.md settings and S90 tests, 200 to 208 are the sandbox's milestone 2 tests,
+209 to 219 are the release-fix tests, 220 to 286 are the Draft 0.3 conformance tests, and
+287 to 295, 298 to 300, 310, 312 and 330 to 337 are the Draft 0.4 conformance tests. The cases
+of test 301 are inside other tests, and test 318 is not automated.
 RESULTS.md is a saved earlier run. The author maintains additional internal test suites.
 Tests 6/39/62 retain deployment/browser limits. The runner refuses a run whose environment sets a start
 setting (VA_PRECONDITIONS and the others it would leak into the servers it starts); run with
@@ -41,11 +45,15 @@ database keeps the value recorded when it was created, and a start whose
 VA_PRECONDITIONS disagrees with it refuses to start (use a new database file or set
 the variable to match). Any other setting given at start that disagrees with the value an
 existing database stores also refuses to start with a clear message; a matching value starts
-as before. `preconditions` cannot be changed on a live database through the administrative
+as before. While no setting can be read at all, also at start, every guarded request is refused
+(S81; a database whose settings row was deleted is such a one, not a new one): `permission_denied` for an operation that needs the checked, not atomic mode, whose open
+approval records are closed (S28(4)), and `approval_unavailable` for every other one (S15). The
+approval pages then show and record nothing, apart from the revocation of a grant by the person
+who made it. `preconditions` cannot be changed on a live database through the administrative
 surface, only with a new database. An operation that uses preconditions is a covered operation
 (profile-server-issued S67). The sandbox implements covered operations behind this
 setting (approval contexts and request keys, S67 to S70); they are experimental in
-Draft 0.3 (core Section 12) and off in every mode unless set. With preconditions on, the
+Draft 0.4 (core Section 12) and off in every mode unless set. With preconditions on, the
 server holds a 256-bit HMAC key for `state_hash` and `manifest_hash` (S61); it generates one
 when the database has none, and a configured key shorter than 256 bits is refused at start.
 Every permission decision is made by `authorize` and every record read resolved by
@@ -95,11 +103,42 @@ S80; covered operations are implemented behind VA_PRECONDITIONS=1 and remain exp
   named record immediately before the write and sends nothing where the read finds a
   conflict or another identifier — the check is documented as not atomic with the write.
   A write that still reached the surviving record is outcome misdirected, recorded in the
-  audit record with the identifier it was applied to. Setting sor.idempotent=true models a
-  system that treats a repeat keyed by the receipt identifier as the same write (S25):
-  where an outcome is unknown the server may send it again and reports the recovered
-  outcome. sor.inject('before-get', fn) models a read that does not complete; the answer
+  audit record with the identifier it was applied to. The default system compares the
+  condition of a write and makes the write in one transaction (S28). Every system refuses an
+  update or a delete whose object type is not that of the record, as a record that is gone, so
+  a grant for one object type changes no record of another (S47). sor.idempotent is a
+  label the tests set for a system that would take a repeat as the same write. Nothing reads
+  it, and it changes nothing: a write whose outcome is unknown is not sent again on any
+  system (S25). sor.inject('before-get', fn) models a read that does not complete; the answer
   is approval_unavailable and nothing is consumed (S60(i)).
+- The check before the write (S28, S64). The check reads each named record once, after
+  consumption. The server starts no write more than 5 seconds after it sent the first read
+  of the check (Core.CHECK_BOUND_SECONDS), and none where a read of the check was not
+  answered: nothing is sent, the entries are not_sent and the approval stays consumed. The
+  bound is compared before each entry's write, so in a request with several entries those
+  that come up after it are not_sent.
+  While a request checks and writes a record, no other guarded write to that record is
+  checked or sent by any instance on the database. A check waits at most 2 seconds for that
+  (Core.CHECK_WAIT_SECONDS) and otherwise counts as one that did not complete. A
+  reservation covers all writes of the request to the record and ends after at most 15
+  seconds, the bound plus 10 seconds for the answers to all of them
+  (Core.ANSWER_WAIT_SECONDS), also where its instance stopped.
+  Limit: this server ends the reservation at that time, but it does not stop waiting for an
+  answer, as S28(2) requires. The sandbox's system of record is a synchronous call in the
+  same process, which answers or fails and cannot be interrupted. If that call, or the
+  process inside it, were held for longer, another request could check and write the same
+  record meanwhile, and a late answer would still be recorded as the outcome. A server that
+  calls a system of record over a network needs a deadline on the calls themselves, at most
+  this long in total, and reports a write not answered by then as unknown. No test covers
+  this.
+- The checked, not atomic mode (S28, S29). Where the system of record offers no conditional
+  write, a covered operation is refused with permission_denied before any record is read,
+  unless an administrator lists it in the setting checked_not_atomic_operations (default:
+  none; refused where the system of record makes the write conditional). In the mode the
+  check above also compares the state the approval is bound to, or for a query that the
+  record is still selected, and a difference is conflict. The check is not atomic with the
+  write: a change made after it is not detected, and the approval page says so. Taking an
+  operation off the list closes its pending and approved records.
 - Results and identifiers (S77). A write's result carries only what the request sent and
   the count changed, never record content, values the server derived from record state or
   the system of record's own text; per-record entries appear only for misdirected writes.
@@ -108,7 +147,9 @@ S80; covered operations are implemented behind VA_PRECONDITIONS=1 and remain exp
   entry succeeded and at least one did not); a result, not a refusal, carries partial and
   in_progress. not_sent is recorded internally for entries blocked by another entry's
   pre-write check, and no reason member is offered (the closed list the server documents is
-  empty). An
+  empty). The message of a conflict on a covered operation says whether a record exists
+  already, is gone or changed after the approval, to a principal that may read it only
+  (Section 7). An
   identifier returned by the system of record is checked against ^[A-Za-z0-9_-]{1,64}$
   before it is returned or placed in a message, shown only to a principal established to
   read that record, and withheld (the result says so) otherwise.
@@ -134,8 +175,8 @@ S80; covered operations are implemented behind VA_PRECONDITIONS=1 and remain exp
 - Supersession (S35, S50). Recording a decision or a grant is one atomic step that
   applies only if the record is still pending. When an approval is consumed, every other
   pending or approved record for the same change hash is closed as superseded in the
-  same transaction; its page says the change already ran under another approval and a
-  decision posted to it records nothing. On a failed consumption re-check the sandbox
+  same transaction; its page says the change was already handled under another approval,
+  gives the recorded outcome, and a decision posted to it records nothing. On a failed consumption re-check the sandbox
   repeats the handling of a request once and then refuses `approval_unavailable`, unless the
   change was consumed meanwhile, which is answered with its recorded outcome (S13). This
   server applies these settings to a request in flight: the maximum lifetime and the skew,
@@ -143,6 +184,11 @@ S80; covered operations are implemented behind VA_PRECONDITIONS=1 and remain exp
   the operation's approver types, the approval's own expiry, a covered context's pending
   lifetime and the grant ceilings. It completes a request under the settings version it was
   verified with for the audience of a server-issued approval or grant, the state key and the selection limit (S13); a signed receipt's audience is checked again at consumption.
+  Where the checked, not atomic mode of a covered operation is no longer enabled, or the
+  account no longer allows it an approver type of the server-issued profile, the consumption
+  transaction closes the operation's records and refuses with permission_denied or
+  approver_not_authorized; so does a page or a decision, which says that a setting changed
+  (S28, S66, tests 280, 294 and 332).
 - The approval page (S64, S71, S78). Every approval page says the approval is for the
   change as requested and not for the state of the record when the write runs, and marks
   current values as current values that may change. To a person permitted to read, the
@@ -169,7 +215,7 @@ generates one at start and prints it once on the operator's console.
 Only synthetic data belongs here; the organization issuer key is public RFC material.
 JWS cap 8192 bytes; lifetime 300s; skew 0; selection 100; pending 3600s/cap 10.
 Provider cache 3600s; unknown-kid refresh at most once/minute; local revocation immediate.
-State hashes/conditional writes are used only under VA_PRECONDITIONS=1. Audit heads are unanchored. No execution retries; consumed records are kept at least the retention floor (see Settings).
+State hashes/conditional writes are used only under VA_PRECONDITIONS=1. The chain head is not anchored outside the server's control, so the chain check does not show a rewrite by the server's own operator or the removal of the newest records (S24, S89). No execution retries; consumed records are kept at least the retention floor (see Settings).
 core.admin(VA_ADMIN, 'settings', {grantConfig: {[account]: {[operation]:
 {maxRecords, maxSeconds, anyRecord}}}, pageAdministrators: {[account]: ['test-admin']}})
 controls eligibility, finite positive integer caps, any-record enablement and page admins.
@@ -186,6 +232,15 @@ grant terms and grant matching. A new value or its absence identifies a new chan
 the same value replays the consumed outcome. Approval pages report earlier requests from
 the same principal in the same account differing only in this argument that were denied,
 cancelled by a client decline or consumed, while the server holds those records.
+Such a request matches no grant while the earlier one is locked by a denial or a decline, or
+while its outcome, or that of an entry, is unknown or in progress (S34, test 299). A create
+may leave out `id` only where the system of record assigns identifiers (`sor.assignIds`, off
+by default); such a create is offered no grant (test 298).
+
+For an operation that is not covered, an approval that fails a time check is no approval: the
+next request gets a new pending record, which replaces it for good, or runs under a matching
+grant (S27, tests 330 and 331). Finding no approval, checking the cap and creating the record
+are one transaction, so the sandbox has no moment for the hook `before-record-creation`.
 
 A request carrying `cancel` completes step 1, including record-scoped write checks,
 then answers from approval records without further reads of record state or replacing
@@ -227,8 +282,8 @@ not run again.", "This change was denied on <time>. It will not run." or "A stan
 grant was made from this change on <time>." followed by "It has not been used yet."
 or "This change ran under that grant on <time>." with a link to the grants page; the
 titles are Change approved, Change denied and Grant created. A superseded record's
-page says "This change already ran under another approval, so this link can no longer
-be decided." under the title Change already run, and a record whose identifier
+page says "This change was already handled under another approval, so this link can no longer
+be decided." with the recorded outcome under the title Change already handled, and a record whose identifier
 resolves to another record gets "This change can no longer be decided" with the
 resolution, no decision form and no grant offer. A second
 decision posted to a decided record returns that same outcome page saying which decision
@@ -256,7 +311,8 @@ record", "Update records matching a filter", "Delete records"), selectors
 ("Object type", "Action", "Filter") and fields ("Owner", "Lifecycle stage",
 "Notes", "Email", "Phone", "Company"); the technical identifier follows in
 parentheses, and an unmapped defined property falls back to a tidied form of its
-name. Times read like "19 Nov 2026, 15:29 UTC", the one form used on every page. The value beside the minutes input is
+name. An operation of the HTTP mapping is headed with its method and its whole request
+target, for example "PATCH:/records". Times read like "19 Nov 2026, 15:29 UTC", the one form used on every page. The value beside the minutes input is
 labelled "Latest possible expiry" and says it is the maximum; the grant
 confirmation states the expiry actually set, the record limit and the shape in
 words, and repeats the any-record warning when that shape was granted. /grants
@@ -329,6 +385,7 @@ operations — never its logic: no value turns a check off. The first release is
 | `retention_floor_seconds` | S13 floor (max lifetime + skew) | at least the S13 floor and at most one year | a shorter floor, down to the S13 floor; a longer floor is a tightening, allowed up to one year | S13, S35 |
 | `read_tool_denied_answer` | `absent` | `absent` (this release offers only the absent answer) | none | Section 2 |
 | `approver_model` | `permission` | `permission`, `named`, `administrators` | adding a model | S22, S76 |
+| `checked_not_atomic_operations` | none | operations whose write the system of record cannot make conditional, at most 100 | adding an operation | S28, S29 |
 
 The deployment record also states the principal model in force (`delegated`, `dedicated` or
 `service_account`; the sandbox's default is `dedicated`, a credential with its own scope), as
@@ -355,6 +412,18 @@ guarded tool or the agent's credential:
 ```js
 core.admin(VA_ADMIN, 'settings', { pending_lifetime_seconds: 3600, approver_model: 'named' })
 ```
+
+The checked, not atomic mode has no start variable. An administrator lists the operations, each
+written as `mcp:tools/call:<tool name>` or `http:<METHOD>:<request target>`:
+```js
+core.admin(VA_ADMIN, 'settings', { checked_not_atomic_operations: ['mcp:tools/call:manage_records'] })
+```
+The default system of record makes its writes conditional, so there the setting is refused and is
+not needed. It applies to a system of record with `sor.conditional=false`, with VA_PRECONDITIONS=1.
+
+The change can be made by a process of its own beside a running server, on the same database
+and with no approval pages: a tightened limit is written to the open requests and the grants
+in the store, so raising it again gives none of them back what it took (S84).
 An operator may also set `VA_PENDING_LIFETIME`, `VA_PENDING_CAP`, `VA_SELECTION_LIMIT`,
 `VA_RETENTION_FLOOR`, `VA_MAX_LIFETIME`, `VA_SKEW`, `VA_GRANT_CHARGE_LIMIT`,
 `VA_GRANT_SECONDS_LIMIT`, `VA_KEY_CACHE`, `VA_APPROVER_NOTIFICATION` (0/1) and
@@ -364,10 +433,13 @@ reason on stderr before any request is served.
 **Deployment record.** `node src/deployment-record.mjs` prints, for the database `VA_DB`
 names, one JSON object with a member for each setting in force, the principal model, the
 account's configuration and where each setting differs from its default, with its SHA-256
-`config_hash` (the same object `core.admin(VA_ADMIN, 'deploymentRecord')` returns on the admin
-path). The `config_hash` is the base64url SHA-256 of the RFC 8785 serialization of that
-object (S87). Every consumption and outcome audit record carries the `config_hash` in force,
-each change of a setting and each new deployment record is in the audit chain (S86, S87), and
+`config_hash` (the same object `core.admin(VA_ADMIN, 'deploymentRecord', {account})` returns on
+the admin path). There is one record for each account: set `VA_ACCOUNT` to print it. Without an
+account the output is a view of the whole deployment, whose hash no audit record carries. The `config_hash` is the base64url SHA-256 of the RFC 8785 serialization of that
+object (S87). Every consumption and outcome audit record carries the `config_hash` its
+request was verified under. Each change of a setting, the registration and removal of an issuer
+included, and each new deployment record is in the audit chain (S86, S87), the one in force at
+start before the first request of the account, and
 the hash is not part of the change hash the agent sees.
 
 **Notifications.** With `approver_notification` on and a pending lifetime over one hour, each

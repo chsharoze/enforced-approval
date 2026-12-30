@@ -2,14 +2,17 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { approvalPage, outcomePage } from '../src/pages.mjs';
-import { ISSUER, CREATE, QUERY } from '../src/core.mjs';
+import { Core, ISSUER, CREATE, QUERY } from '../src/core.mjs';
 import { sign } from '../src/receipt.mjs';
 
 const vectors=JSON.parse(readFileSync(new URL('../spec/vectors/vectors.json',import.meta.url)));
 
-export function cases({helpers:{setup,req,ask},call,A,P}) {
+export function cases({helpers:{setup,req,ask,browser},call,A,P}) {
   const tests=[],names=[];
   const person={id:'test-person',authenticated:true};
+  // S68(6): what the page of a record closed at consumption says, in the text's words or
+  // the earlier ones; the page of a record closed by a setting says neither.
+  const ALREADY=/already (?:handled|ran)/i;
   const add=(name,test)=>{names.push(name);tests.push(test);};
   const answered=(r,action)=>action?{...r,inputResponses:{approve:{action}}}:r;
   const store=f=>JSON.stringify(Object.fromEntries(['pending','contexts','used','grants','server_grants','outcomes'].map(table=>[table,f.core.db.prepare('SELECT * FROM '+table+' ORDER BY rowid').all()])));
@@ -69,10 +72,9 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
       members.push('approval_url','pending_expires','poll_interval');
       if(reader||!covered)members.push('change');
     }
-    // What the answer may carry beyond its required members: the members Draft 0.2 gave
-    // approval_expired are ignored only there; every other non-approval_required error
-    // may carry a message, as before.
-    const ignored=out.approval.error==='approval_required'?[]:out.approval.error==='approval_expired'?['message','audience','operation','approver_types','max_lifetime']:['message'];
+    // An approval_required answer carries exactly its members; any other error may carry a
+    // message beyond them.
+    const ignored=out.approval.error==='approval_required'?[]:['message'];
     const present=Object.keys(out.approval).filter(member=>!ignored.includes(member));
     assert.deepEqual(present.sort(),members.sort(),label+' answer members were '+JSON.stringify(out.approval));
   }
@@ -80,13 +82,18 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
     const a=approved(covered,'consume-'+covered+'-'+kind),before=a.f.count();
     if(!reader)a.f.sor.permission(A,P,a.r.operation,false,true);
     a.f.sor.inject('before-consume',()=>invalidate(kind,a));
-    const out=call(a.f,a.r),expired=!covered&&kind==='tightened';
-    assert.equal(out.approval?.error,expired?'approval_expired':'approval_required',kind+' returned '+out.approval?.error+' instead of the repeat answer');
-    assertAnswerShape(out,{covered,reader,required:!expired,label:kind+' '+(reader?'reader':'non-reader')});
+    const out=call(a.f,a.r);
+    assert.equal(out.approval?.error,'approval_required',kind+' returned '+out.approval?.error+' instead of the repeat answer');
+    assertAnswerShape(out,{covered,reader,required:true,label:kind+' '+(reader?'reader':'non-reader')});
     const rows=a.f.core.db.prepare('SELECT id,status,context FROM pending ORDER BY rowid').all(),original=rows.find(row=>row.id===a.recordId);
-    if(expired) {
-      assert.equal(rows.length,1,'expired approval was replaced');
-      assert.equal(original.status,'approved','expired approval changed status instead of remaining history at W0');
+    if(!covered&&kind==='tightened') {
+      // S27: the new pending record replaces the approval that fails the time check. The
+      // text does not name the state the replaced record is then held in.
+      assert.notEqual(original?.status,'approved','the approval that fails the time check is still approved');
+      const open=rows.filter(row=>row.status==='pending');
+      assert.equal(open.length,1,'the answer left '+open.length+' pending records instead of one new one');
+      assert.notEqual(open[0].id,a.recordId,'the replaced record was opened again instead of a new one');
+      assert.equal(out.approval.approval_url.split('/').at(-1),open[0].id,'the answer does not name the new pending record');
     } else {
       assert.equal(rows.length,2,kind+' did not create exactly one pending replacement');
       assert.equal(original.status,kind==='tightened'?'expired':'superseded',kind+' old record has wrong status');
@@ -392,8 +399,11 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
     assert.equal(cancellations.length,1,'decline wrote '+cancellations.length+' cancellation decision records');
   });
 
-  add('Interleaved unknown consumption replays without an extra execution',()=>{
+  // 257. S25: the write is not sent again, also where the system of record would treat a
+  // repeat as the same write (`idempotent`).
+  add('Interleaved unknown consumption replays without an extra execution',()=>collect([false,true].map(idempotent=>['idempotent='+idempotent,()=>{
     const a=approved(true,'unknown-race-257'),write=a.f.sor.write.bind(a.f.sor);
+    a.f.sor.idempotent=idempotent;
     let sends=0;
     a.f.sor.write=(...args)=>{sends++;return write(...args);};
     a.f.sor.inject('before-consume',()=>{
@@ -402,16 +412,17 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
       assert.equal(b.result?.outcome,'unknown','interleaved request did not record unknown: '+JSON.stringify(b));
       assert.equal(sends,1,'interleaved request did not execute exactly once');
     });
-    const out=call(a.f,a.r),settled=out.result?.recorded_outcome?.outcome;
-    assert(['unknown','success'].includes(settled),'request A returned '+JSON.stringify(out)+' instead of recorded unknown or recovered success');
-    assert(sends<=2&&a.f.count()===1,'an ordinary replay made a distinct second write: sends='+sends+' changed='+a.f.count());
+    const out=call(a.f,a.r);
+    assert.equal(out.result?.recorded_outcome?.outcome,'unknown','request A returned '+JSON.stringify(out)+' instead of the recorded unknown outcome');
+    assert.equal(sends,1,'request A sent the unknown write again: sends='+sends);
+    assert.equal(a.f.count(),1,'the system of record holds '+a.f.count()+' changes');
     for(const action of ['decline','cancel']) {
       const before=store(a.f),sent=sends,answer=call(a.f,answered(a.r,action));
-      assert.equal(answer.result?.recorded_outcome?.outcome,settled,action+' changed the retained outcome to '+answer.result?.recorded_outcome?.outcome);
+      assert.equal(answer.result?.recorded_outcome?.outcome,'unknown',action+' changed the retained outcome to '+answer.result?.recorded_outcome?.outcome);
       assert.equal(sends,sent,action+' sent the unknown write again');
       assert.equal(store(a.f),before,action+' changed a stored row');
     }
-  });
+  }])));
 
   add('Covered lock answers omit hash and skip record reads',async()=>{
     for(const kind of ['denial','decline']) {
@@ -577,7 +588,7 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
       const a=uncoveredGrantFixture('uncovered-grant-audit-268-'+code),out=refuseAtConsumption(a,code),charged=a.f.pending.grants.get(a.grantId).charged;
       assert.equal(out.approval?.error,code,'uncovered '+code+' race returned '+out.approval?.error);
       const audit=a.f.core.records().filter(x=>x.record_phase==='refusal').at(-1);
-      for(const member of ['receipt_id','issuer','grant_id','grant_shape','config_hash','approver_type','approver_id'])assert(!Object.hasOwn(audit.action_detail,member),'uncovered '+code+' audit leaked '+member+': '+JSON.stringify(audit.action_detail));
+      for(const member of ['receipt_id','issuer','grant_id','grant_shape','approver_type','approver_id'])assert(!Object.hasOwn(audit.action_detail,member),'uncovered '+code+' audit leaked '+member+': '+JSON.stringify(audit.action_detail));
       const lookup=call(a.f,a.r);
       assert.deepEqual(out.approval,lookup.approval,'grant-lock response differed from lookup');
       assert.equal(a.f.count(),0,'uncovered grant lock executed a write');
@@ -593,7 +604,7 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
     assert.doesNotMatch(approvalPage(shown),/no longer matched the record/i,'S85-voided approval showed the record-changed warning');
     const closed=outcomePage(a.f.pending.outcome(a.recordId));
     assert(closed.includes('A setting changed after this approval'),'the closed record\'s page does not say a setting changed after the approval: '+closed);
-    assert(!closed.includes('already ran'),'the closed record\'s page says the change already ran: '+closed);
+    assert.doesNotMatch(closed,ALREADY,'the closed record\'s page says the change was already handled under another approval: '+closed);
     assert(closed.includes('What to do next'),'the closed record\'s page does not tell the person what to do next (S58): '+closed);
     // The same S85-voided approval closed on the request path, with no page display:
     // a repeat with no response closes the old record as superseded, its outcome page
@@ -607,7 +618,7 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
     assert.equal(b.f.core.db.prepare("SELECT count(*) n FROM pending WHERE context=? AND status='pending'").get(b.token).n,1,'the request path left no new pending record in the same context');
     const requestClosed=outcomePage(b.f.pending.outcome(b.recordId));
     assert(requestClosed.includes('A setting changed after this approval'),'the request path closed record\'s page does not say a setting changed after the approval: '+requestClosed);
-    assert(!requestClosed.includes('already ran'),'the request path closed record\'s page says the change already ran: '+requestClosed);
+    assert.doesNotMatch(requestClosed,ALREADY,'the request path closed record\'s page says the change was already handled under another approval: '+requestClosed);
     assert(requestClosed.includes('What to do next'),'the request path closed record\'s page does not tell the person what to do next (S58): '+requestClosed);
   });
   add('Grant match on consumption repeat replays interleaved outcome',()=>{
@@ -719,15 +730,21 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
     assert.equal(a.f.core.db.prepare('SELECT count(*) n FROM outcomes WHERE request_key=?').get(requestKey).n,1,'the live grant did not leave exactly one outcome');
     assert.equal(a.f.pending.get(a.recordId).status,'superseded','the original approval is not closed as superseded when the grant consumes the request key (S68(6))');
   });
-  add('Approval expired refusal carries a plain-words message',()=>{
-    const f=setup(),r=req(f,'expired-message-275'),id=ask(f,r);
+  add('The refusal after a lapsed approval has a message',async()=>{
+    // Sent over the HTTP mapping, because the mapping puts the link in the message (S59).
+    const f=setup(),r={...req(f,'expired-message-275'),operation:'http:PATCH:/records'},id=ask(f,r);
     decide(f,id,'approve');
     const claims=JSON.parse(f.pending.get(id).claims);
     f.time(claims.exp+1);
-    const out=call(f,r);
-    assert.equal(out.approval?.error,'approval_expired','the fixture returned '+out.approval?.error);
-    assert.equal(typeof out.approval?.message,'string','approval_expired omitted message');
-    assert(out.approval.message.length>0,'approval_expired message was empty');
+    const sent=await browser(f).send('PATCH','/records',JSON.stringify(r.args)),approval=JSON.parse(sent.body).approval;
+    assert.equal(approval?.error,'approval_required','the request after the approval lapsed was answered '+approval?.error);
+    assert.equal(sent.status,403,'the refusal has status '+sent.status);
+    assert.equal(typeof approval.message,'string','the refusal has no message');
+    assert(approval.message.length>0,'the message of the refusal is empty');
+    assert.equal(typeof approval.approval_url,'string','the refusal has no approval link');
+    assert.notEqual(approval.approval_url.split('/').at(-1),id,'the refusal gives the link of the lapsed approval');
+    assert(approval.message.includes(approval.approval_url),'the message does not contain the approval link: '+approval.message);
+    assert.equal(f.count(),0,'the lapsed approval executed a write');
   });
   add('Ended covered denial reopens at cap in the same context',()=>{
     const f=setup({preconditions:true,pendingCap:1,pendingLifetime:7200,approverNotification:true}),r=req(f,'covered-at-cap-276'),id=ask(f,r);
@@ -757,9 +774,24 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
     const audit=a.f.core.records().filter(x=>x.record_phase==='refusal').at(-1);
     for(const member of ['approver_id','approver_type'])assert(!Object.hasOwn(audit.action_detail,member),'the approval_cancelled refusal audit leaked '+member+': '+JSON.stringify(audit.action_detail));
   });
-  add('A not-covered approval voided by a setting change is closed with that reason',()=>{
+  add('A not-covered approval voided by a setting change is closed with that reason',async()=>{
     const a=approved(false,'settings-reason-278');
     a.f.core.admin(a.f.options.adminCredential,'settings',{approverModel:'named'});
+    // The page before a request replaced the approval, and in a covered context.
+    const covered=approved(true,'settings-reason-278');
+    covered.f.core.admin(covered.f.options.adminCredential,'settings',{approverModel:'named'});
+    for(const [x,link] of [[a,a.recordId],[covered,covered.recordId],[covered,covered.token]]) {
+      const before=outcomePage(x.f.pending.outcome(link));
+      assert(before.includes('A setting changed after this approval'),'the page of a voided approval does not say that a setting changed: '+before);
+      assert.doesNotMatch(before,/can be used until/,'the page of a voided approval says that it can be used: '+before);
+    }
+    // S50: the same decision posted again returns the first result, and another one is refused.
+    const repeated=setup(),rid=ask(repeated,req(repeated,'settings-repeat-278')),b=browser(repeated);await b.login();await b.show(rid);
+    const first=await b.decide(rid,'approve');assert.equal(first.status,200);
+    repeated.core.admin(repeated.options.adminCredential,'settings',{approverModel:'named'});
+    const again=await b.decide(rid,'approve');
+    assert.deepEqual([again.status,again.body],[first.status,first.body],'the same decision posted again does not return the first result');
+    assert.notEqual((await b.decide(rid,'deny')).status,200,'another decision is accepted');
     const out=call(a.f,a.r);
     assert.equal(out.approval?.error,'approval_required','the repeat after the setting change was answered '+out.approval?.error);
     const rows=a.f.core.db.prepare('SELECT id,status FROM pending ORDER BY rowid').all();
@@ -767,7 +799,7 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
     assert.equal(a.f.pending.get(a.recordId).status,'superseded','the voided approval was closed as '+a.f.pending.get(a.recordId).status);
     const closed=outcomePage(a.f.pending.outcome(a.recordId));
     assert(closed.includes('A setting changed after this approval'),'the closed record\'s page does not say a setting changed after the approval: '+closed);
-    assert(!closed.includes('already ran'),'the closed record\'s page says the change already ran under another approval: '+closed);
+    assert.doesNotMatch(closed,ALREADY,'the closed record\'s page says the change was already handled under another approval: '+closed);
     assert(closed.includes('What to do next'),'the closed record\'s page does not tell the person what to do next (S58): '+closed);
   });
   add('The repeat bound sends nothing for an unknown outcome',()=>{
@@ -796,7 +828,6 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
     assert.equal(out.ok,true,'request A was not answered with the recorded outcome: '+JSON.stringify(out));
     assert.equal(out.result?.recorded_outcome?.outcome,'unknown','request A returned '+JSON.stringify(out)+' instead of B\'s recorded unknown outcome');
     assert.equal(out.result.recorded_outcome.sent_now,false,'the bound answer says something was sent now');
-    assert(!Object.hasOwn(out.result.recorded_outcome,'sent_again'),'the bound answer says the write was sent again');
     assert.equal(sends,1,'request A sent the write again at the bound; the system of record received '+sends+' sends');
     assert.equal(a.f.count(),1,'the race executed '+a.f.count()+' writes');
     assert.equal(a.f.core.db.prepare('SELECT count(*) n FROM outcomes WHERE request_key=?').get(requestKey).n,1,'the race created another outcomes row for the request key');
@@ -818,10 +849,13 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
       const f=setup({operationTypes:{[CREATE]:['person']},approverTypes:['person','grant'],stateKey:vectors.state_manifest_hmac_key,...(kind.startsWith('covered')?{preconditions:true}:{})});
       const r=req(f,'approver-type-recheck-280-'+kind);
       if(kind.endsWith('grant'))decide(f,ask(f,req(f,'approver-type-recheck-280-'+kind+'-seed')),'grant');
-      else decide(f,ask(f,r),'approve');
-      return {f,r};
+      const recordId=kind.endsWith('grant')?undefined:decide(f,ask(f,r),'approve').recordId;
+      return {f,r,recordId};
     };
-    await collect(['uncovered','covered','grant','covered-grant','covered-person-grant-types'].map(kind=>[kind,()=>{
+    // Core.COMPLETES_APPROVER_TYPES_IN_FLIGHT: true where the server completes a request in
+    // flight under the approver types it was verified with (S13). It then runs two cases.
+    const completes=Core.COMPLETES_APPROVER_TYPES_IN_FLIGHT===true;
+    await collect((completes?['covered','covered-grant']:['uncovered','covered','grant','covered-grant','covered-person-grant-types']).map(kind=>[kind,()=>{
       // The covered-grant case runs the step 9 re-check on a grant a covered request
       // matched; the covered-person-grant-types case leaves `grant` allowed while `person`
       // no longer is, so the person approval is refused while the account still has a
@@ -834,6 +868,18 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
       g.f.core.admin(g.f.options.adminCredential,'settings',{approverTypes:types});
       const reads=g.f.sor.reads();
       const fresh=call(g.f,a.r);
+      // S66: a server that completes a request in flight under the settings it was verified
+      // with completes a covered request already matched to a grant.
+      if(completes&&kind==='covered-grant') {
+        assert.equal(out.ok,true,kind+': the request already matched to a grant completes, but was answered '+out.approval?.error);
+        assert.equal(a.f.count(),1,kind+': the request writes once');
+        for(const from of ["pending WHERE status='consumed'",'used','outcomes'])assert.equal(a.f.core.db.prepare('SELECT count(*) n FROM '+from).get().n,1,kind+': one approval is consumed and one outcome recorded: '+from);
+        assert.equal(a.f.pending.grants.get(a.f.core.db.prepare('SELECT id FROM server_grants').get().id).charged,1,kind+': the grant is charged once');
+        assert.equal(fresh.approval?.error,'approver_not_authorized',kind+': the request sent after the change is refused');
+        assert(!Object.hasOwn(fresh.approval,'change_hash'),kind+': the answer after the change carries no change_hash');
+        assert.equal(g.f.sor.reads(),reads,kind+': the request sent after the change reads no record state');
+        return;
+      }
       assert.equal(out.ok,false,kind+': the request executed although the account no longer allows its approver type: '+JSON.stringify(out));
       assert.equal(a.f.count(),0,kind+': the raced request executed a write');
       assert.equal(a.f.core.db.prepare("SELECT count(*) n FROM pending WHERE status='consumed'").get().n,0,kind+': the raced request consumed an approval');
@@ -849,8 +895,7 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
       // stays comparable). Compare approval_url for presence and shape and pending_expires
       // for presence, and every other member strictly — error, change_hash, audience,
       // operation, approver_types, grant_status, request_key — the fixtures sharing the S61
-      // key and the clock. The comparison stays 'raced equals fresh': no case names its
-      // error, and no member is exempt from being compared.
+      // key and the clock. No member is exempt from being compared.
       for(const m of new Set([...Object.keys(out.approval),...Object.keys(fresh.approval)])) {
         const inRaced=Object.hasOwn(out.approval,m),inFresh=Object.hasOwn(fresh.approval,m);
         assert.equal(inRaced,inFresh,kind+': the raced and fresh answers disagree on the presence of '+m);
@@ -863,24 +908,49 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
         if(m==='pending_expires')continue;
         assert.deepEqual(out.approval[m],fresh.approval[m],kind+': the raced answer differed from the identical request after the change on '+m+': raced='+JSON.stringify(out.approval[m])+' fresh='+JSON.stringify(fresh.approval[m]));
       }
-      // the member comparison alone cannot tell a server
-      // whose raced answer is the S66 refusal with a change_hash or a record-state read
-      // behind it. Where the fresh answer is that refusal — the approver_not_authorized
-      // that carries no change_hash, the cases whose account then allows no server-issued
-      // approver type at all — say so: both answers are approver_not_authorized, carry no
-      // change_hash, and the request read no record state to be refused (S66). The gate is
-      // the fresh answer's own members, not the case name: a case whose account still
-      // allows a type can be answered approver_not_authorized with a change_hash (the S85
-      // refusal of the record the request brought), which is not S66's refusal, and a case
-      // whose fresh answer is approval_required is not answered by S66 at all; the raced
-      // and fresh answers of those cases are compared by the member loop above only.
-      if(fresh.approval?.error==='approver_not_authorized'&&!Object.hasOwn(fresh.approval,'change_hash')) {
-        assert.equal(fresh.approval.error,'approver_not_authorized',kind+': the fresh answer was '+(fresh.approval?.error??'success')+' instead of the S66 refusal');
-        assert(!Object.hasOwn(fresh.approval,'change_hash'),kind+': the fresh S66 refusal carried a change_hash');
-        assert.equal(g.f.sor.reads(),reads,kind+': the fresh S66 refusal read record state: '+g.f.sor.reads()+' reads from '+reads);
-        assert.equal(out.approval?.error,'approver_not_authorized',kind+': the raced answer was '+(out.approval?.error??'success')+' instead of the S66 refusal');
-        assert(!Object.hasOwn(out.approval,'change_hash'),kind+': the raced S66 refusal carried a change_hash');
+      // The error of each case. S66: the covered cases whose account then allows only
+      // `policy` have no server-issued type left, so both answers are its refusal, with no
+      // change_hash and no read of record state. In the other cases the stored approval or
+      // grant is no approval (S85) and the request asks for one.
+      const refusedByS66=kind==='covered'||kind==='covered-grant',expected=refusedByS66?'approver_not_authorized':'approval_required';
+      assert.equal(fresh.approval?.error,expected,kind+': the request sent after the change is answered '+expected);
+      assert.equal(out.approval?.error,expected,kind+': the request in flight is answered '+expected);
+      if(refusedByS66) {
+        assert(!Object.hasOwn(fresh.approval,'change_hash'),kind+': the answer after the change carries no change_hash');
+        assert(!Object.hasOwn(out.approval,'change_hash'),kind+': the answer in flight carries no change_hash');
+        assert.equal(g.f.sor.reads(),reads,kind+': the request sent after the change reads no record state');
       }
+      // S66: the person's approval is closed when the condition begins to hold, also for a
+      // request in flight, so allowing `person` again does not revive it (S84).
+      if(kind==='covered') {
+        assert.equal(a.f.pending.get(a.recordId).status,'superseded',kind+': the approval is closed as superseded when the account allows only policy');
+        a.f.core.admin(a.f.options.adminCredential,'settings',{approverTypes:['person','grant']});
+        const again=call(a.f,a.r);
+        assert.equal(again.approval?.error,'approval_required',kind+': with person allowed again the request asks for a new approval, but was answered '+(again.approval?.error??'a result'));
+        assert.equal(a.f.count(),0,kind+': the closed approval writes nothing');
+      }
+    }]));
+    // The sandbox's own: the consumption transaction itself refuses, so the answer is the same
+    // at the bound on handling a request again (S13, S66). Another setting, which stops the
+    // person's approval and is changed back for the covered case, makes the request be handled
+    // again first; in the covered-grant case the second pass is under the grant.
+    if(!completes)await collect(['covered','covered-grant'].map(kind=>[kind+', at the repeat bound',()=>{
+      const {f,r}=build('covered'),set=data=>f.core.admin(f.options.adminCredential,'settings',data);let passes=0;
+      if(kind==='covered-grant')decide(f,ask(f,req(f,'approver-type-recheck-280-bound-seed')),'grant');
+      const race=()=>{
+        if(++passes===1) {
+          set({maxLifetime:60});f.sor.inject('before-consume',race);
+          if(kind==='covered')f.sor.inject('before-get',()=>set({maxLifetime:300}));
+        } else set({approverTypes:['policy']});
+      };
+      f.sor.inject('before-consume',race);
+      const out=call(f,r);
+      assert.equal(passes,2,'fixture: the request did not reach consumption twice');
+      assert.equal(out.approval?.error,'approver_not_authorized','the request at the bound was answered '+(out.approval?.error??'a result'));
+      assert(!Object.hasOwn(out.approval,'change_hash'),'the answer carries no change_hash');
+      assert.equal(f.count(),0,'nothing is written');
+      for(const from of ['used','outcomes',"pending WHERE status IN ('pending','approved')"])assert.equal(f.core.db.prepare('SELECT count(*) n FROM '+from).get().n,0,'no row in '+from);
+      if(kind==='covered-grant')assert.equal(f.pending.grants.get(f.core.db.prepare('SELECT id FROM server_grants').get().id).charged,0,'the grant is not charged');
     }]));
   });
   add('Tightening the pending lifetime does not shorten a decline lock below the approval\'s expiry',()=>{
@@ -1111,7 +1181,7 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
       assert.equal(row.display.superseded_reason,'settings_changed','the voided approval was closed without the settings-changed reason');
       const closed=outcomePage(f.pending.outcome(approval.recordId));
       assert(closed.includes('A setting changed after this approval'),'the closed record\'s page does not say a setting changed after the approval: '+closed);
-      assert(!closed.includes('already ran'),'the closed record\'s page says the change already ran under another approval: '+closed);
+      assert.doesNotMatch(closed,ALREADY,'the closed record\'s page says the change was already handled under another approval: '+closed);
       assert.equal(f.core.db.prepare("SELECT count(*) n FROM pending WHERE status='consumed'").get().n,0,'the next request consumed the approval');
       assert.equal(f.core.db.prepare('SELECT count(*) n FROM outcomes').get().n,0,'the next request recorded an outcome');
       assert.equal(f.core.db.prepare('SELECT count(*) n FROM used').get().n,0,'the next request consumed an approval identifier');
@@ -1295,6 +1365,7 @@ export function cases({helpers:{setup,req,ask},call,A,P}) {
         f.core.admin(f.options.adminCredential,'settings',{approverTypes:['person']});
         const r=req(f,'type-voided-grant-285-next'),before=f.count(),out=call(f,r);
         assert.equal(out.approval?.error,'approval_required','the new request was answered '+(out.approval?.error??'success')+' instead of approval_required: a grant of a disallowed type does not match');
+        assert.equal(out.approval.grant_status,'outside','the refusal carries grant_status '+out.approval.grant_status+' instead of outside (S56)');
         assert.equal(f.count(),before,'the new request ran under the disallowed grant');
         assert.equal(f.pending.grants.get(grantId).charged,0,'the new request charged the disallowed grant');
         assert.equal(f.core.db.prepare("SELECT count(*) n FROM pending WHERE status='pending'").get().n,1,'the refusal opened no new pending record');

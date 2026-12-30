@@ -269,6 +269,53 @@ async function compareReadAlias(label, channel, db) {
   const open = await channel.read('rec-OPEN-ALIAS-nd');
   check(`${label} read_record alias: a readable alias is still read`, textPayload(open)?.properties?.owner === 'open-owner-nd', JSON.stringify(open).slice(0, 300));
 }
+// Draft 0.4, S4: a request that lacks a member its write uses (the object type, the
+// records, the fields of an update or a create, the filter or the fields of a query) is
+// `invalid_input` at step 2, on every entry point, for a principal that may not read as for
+// any other: nothing is written, no approval record is created, and the answer carries no
+// approval link, no change and no change hash (S63). Over MCP the tool's input schema finds
+// each of these first; the guard hands its answer to the core, so what the client receives is
+// still the refusal `invalid_input` and not an error of the protocol. The note line prints
+// which layer worded each answer.
+const MISSING_TOOLS = [
+  ['manage_records without objectType', 'manage_records', { action: 'update', records: [{ id: 'rec-EXAMPLE-42', properties: { owner: 'nd-s4' } }] }],
+  ['manage_records without records', 'manage_records', { objectType: 'contact', action: 'update' }],
+  ['manage_records with an entry without properties', 'manage_records', { objectType: 'contact', action: 'update', records: [{ id: 'rec-EXAMPLE-42' }] }],
+  ['update_by_query without set', 'update_by_query', { objectType: 'contact', filter: { lifecycle_stage: 'lead' } }],
+  ['update_by_query without filter', 'update_by_query', { objectType: 'contact', set: { owner: 'nd-s4' } }],
+  ['create_record without properties', 'create_record', { objectType: 'contact', id: 'rec-EXAMPLE-nd-s4-new' }],
+  ['create_record without objectType', 'create_record', { id: 'rec-EXAMPLE-nd-s4-new', properties: { owner: 'nd-s4' } }],
+  ['delete_records without records', 'delete_records', { objectType: 'contact' }],
+];
+const MISSING_HTTP = [
+  ['an update without objectType', { action: 'update', records: [{ id: 'rec-EXAMPLE-42', properties: { owner: 'nd-s4' } }] }],
+  ['an update without records', { objectType: 'contact', action: 'update' }],
+  ['a request with objectType only', { objectType: 'contact' }],
+  ['an update with an entry without properties', { objectType: 'contact', action: 'update', records: [{ id: 'rec-EXAMPLE-42' }] }],
+  ['a create without records and without properties', { objectType: 'contact', action: 'create', id: 'rec-EXAMPLE-nd-s4-new' }],
+  ['a delete without records', { objectType: 'contact', action: 'delete' }],
+];
+const toolSender = client => async ([, name, body]) => { try { return await client.callTool({ name, arguments: body }); } catch (e) { return { thrown: String(e?.message) }; } };
+const httpSender = (base, token) => async ([, body]) => {
+  const res = await fetch(base + '/records', { method: 'PATCH', headers: { authorization: 'Bearer ' + token }, body: JSON.stringify(body) });
+  return { status: res.status, body: await res.json().catch(() => ({})) };
+};
+// What the store and the approval records hold. A database of the organization mode has no
+// approval records at all.
+const footprint = db => withSor(db, s => {
+  const count = name => s.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name) ? s.db.prepare(`SELECT count(*) n FROM ${name}`).get().n : 0;
+  return JSON.stringify({ records: s.db.prepare('SELECT account,id,properties,version FROM records ORDER BY account,id').all(), writes: count('history'), approvals: count('pending'), contexts: count('contexts'), outcomes: count('outcomes') });
+});
+async function compareMissing(label, requests, send, db) {
+  const before = footprint(db), answers = [];
+  for (const request of requests) answers.push(await send(request));
+  const after = footprint(db);
+  check(`${label} S4: every request that lacks a member its write uses is invalid_input`, answers.every(a => !a.thrown && errorOf(a) === 'invalid_input'), requests.map((r, i) => `${r[0]}: ${answers[i].thrown ?? errorOf(answers[i])}`).join('; '));
+  check(`${label} S4: nothing was written and no approval record was created`, after === before, `${before.slice(0, 200)} -> ${after.slice(0, 200)}`);
+  check(`${label} S4: no such answer carries an approval link, a change or a change hash (S63)`, answers.every(a => ['approval_url', 'change', 'change_hash'].every(k => !hasMember(payloadOf(a), k))), JSON.stringify(answers.map(payloadOf)).slice(0, 400));
+  const bySchema = answers.filter(a => String(payloadOf(a)?.message ?? '').startsWith("The request's arguments are not valid for this tool")).length;
+  console.log(`note ${label} S4: ${bySchema} of ${answers.length} answers are worded by the tool's input schema, the others by the server's own check of the request`);
+}
 async function stdioClient(db, log, extra = {}) {
   const client = new Client({ name: 'e2e-nondisclosure-' + log, version: '1' }, { capabilities: {}, versionNegotiation: { mode: { pin: '2026-07-28' } } });
   clients.push(client);
@@ -297,6 +344,7 @@ async function run(covered) {
 
   assertNonReader(`${mode}, before the HTTP mapping requests`, httpDb);
   await compare(`${mode}, HTTP mapping`, httpChannel(web.base, web.token), httpDb, { covered, expected: 'approval_required', requestKey: covered });
+  await compareMissing(`${mode}, HTTP mapping`, MISSING_HTTP, httpSender(web.base, web.token), httpDb);
   assertNonReader(`${mode}, after the HTTP mapping requests`, httpDb);
 
   const connector = new Client({ name: 'e2e-nd-connector', version: '1' }, { capabilities: {}, versionNegotiation: { mode: { pin: '2026-07-28' } } });
@@ -307,6 +355,7 @@ async function run(covered) {
   await compare(`${mode}, MCP connector`, connectorChannel, httpDb, { covered, expected: 'approval_required', requestKey: covered });
   await compareQuery(`${mode}, MCP connector`, connectorChannel, httpDb, covered ? 'permission_denied' : 'approver_not_authorized');
   await compareReadRecord(`${mode}, MCP connector`, connectorChannel);
+  await compareMissing(`${mode}, MCP connector`, MISSING_TOOLS, toolSender(connector), httpDb);
   assertNonReader(`${mode}, after the MCP connector requests`, httpDb);
 
   // S60(c) with the full read model (S60(a), S76): a record-level and a field-level
@@ -338,6 +387,7 @@ async function run(covered) {
     await compare(`${mode}, ${label}`, channel, db, { covered, expected, requestKey: keys });
     await compareQuery(`${mode}, ${label}`, channel, db, queryExpected);
     await compareReadRecord(`${mode}, ${label}`, channel);
+    await compareMissing(`${mode}, ${label}`, MISSING_TOOLS, toolSender(client), db);
     assertNonReader(`${mode}, after the ${label} requests`, db);
   }
 

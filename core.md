@@ -2,7 +2,7 @@
 
 Server-side approval of exact agent actions.
 
-Draft 0.3, 2026-12-07. Core document. Author: Sharoze Iftikhar.
+Draft 0.4, 2026-12-30. Core document. Author: Sharoze Iftikhar.
 
 ## 1. What this is
 
@@ -65,9 +65,14 @@ Residual disclosures. For every guarded operation, a principal can still learn (
 - (i) A read of one record that fails where others succeed (S67). For a covered operation, during such a failure a non-reader's repeat is answered from the context until the open record is displayed and `approval_unavailable` afterwards, which tells it that the page was opened.
 - For a person's approval, S22 is checked when the person decides and not again at use, so an approval authorises its write until it expires, also where that person has since lost the permission. A write under a grant is checked again at use against the permission of the person who made the grant (S46). Where S74 applies, a decision or a grant use can commit up to its bound, plus any delay in the source's own answer, after the permission was withdrawn, the write of a grant use is sent after that commit, and a page sent within the bound stays in front of the person.
 - A principal whose read permission is withdrawn is answered as a reader, before consumption, until the documented period of S60 ends.
+- The rules on a repeated request are for one principal. The principal is part of the change object, so the same request from another principal in the same account is another change: it gets the normal approval request, or runs under a grant of that principal, also where the first principal's write has an unknown outcome. The approval page is not required to tell the approver of the first principal's request (S69), and S34 does not keep that grant from matching.
 - Where the join identifier can be reassigned, a person who is given another person's address carries that person's standing until the proxy and the system of record are both updated (S75).
 - An agent that operates the person's own signed-in browser acts with that person's interactive session. No check on an identity assertion or a session can tell the two apart, and S38 and S75 do not address it. It is narrowed by short sessions and by a second factor that needs a physical action for each decision on the approval pages.
+- This specification does not say how administrators are appointed or replaced, nor how the people who approve are signed in beyond S22, S38, S52 and S75. A person, or an agent, who can change the server's configuration outside the administrative surface, for example the issuer it trusts for sign-in or its administrators, can appear as any approver or administrator.
+- No record of the audit chain is changed or removed (S24), so the chain grows for as long as the server runs, and a record that names an approver or carries a change hash that can be guessed cannot be erased from it. A deployment that must erase such data cannot do so and keep the chain.
 - Where S78 applies and the system of record offers neither a write conditional on the identifier nor a refusal, an identifier that comes to resolve to another record between the server's check and the write changes that other record; the outcome is then `misdirected` where the answer to the write shows it. Where a read does not reveal the resolution, the check cannot find it.
+- Two names or values that differ only in visible characters that look alike, as letters of different scripts or two encodings of one accented letter can, may appear the same to the approver (S51).
+- Where a check before the write is not atomic with it (S28, S64, S78), a change to the record after the check is not detected, and the write can take effect all the same. This includes a write that was sent within the bound of S64 and arrives later, and an earlier write with an unknown outcome that arrives after the check.
 - Whether an object type has a definition whose visibility is restricted. Under S48 a property that is not defined is answered `invalid_input` to a principal established to see every definition of the type and as any other change otherwise, so the answer changes when the type gains or loses a restricted definition.
 
 Item (g) concerns outcomes after consumption, which S60 does not govern. Item (h) follows from S60(a).
@@ -159,29 +164,80 @@ serialized with the JSON Canonicalization Scheme (RFC 8785).
   or copied into `arguments` under a documented name before hashing. Values fixed by configuration for
   the account and the operation are allowed and SHOULD be shown to the approver. Any value that depends
   on the request or on record state MUST be in the change object or covered by `preconditions`. A value the server takes only from its own clock when it executes, such as the time of the write, is not an input under this requirement. The server MUST document each such value for each operation, and in the server-issued profile the approval page SHOULD say that it is set when the write runs. For a copied value in a covered operation, see S67. For the distinguishing argument, see S69(4).
+  The records, the fields and the kind of write (create, update or delete) that the server takes from a change for the
+  permission checks (step 1 of Section 6, S22, S46, S53, S60, S72), for counting records and matching grants (S19, S34,
+  S47), for the bindings of S28 and S29 and for the approval page MUST be those of the write it will make, derived from
+  the same arguments by the same rule. An argument the operation does not use, approval fields apart (S2), such as one
+  that names a kind of write where the operation's name fixes it, MUST NOT change what the write does, which records it
+  touches or its kind, and is still hashed and shown (S51). A request that itself supplies a member the server sets,
+  such as a value copied in under this requirement or S67, or that lacks a member its write uses (the object type, the
+  records, the fields of an update or a create, or an identifier where the system of record does not assign one), MUST be
+  refused with `invalid_input` at step 2; an explicit empty group of fields is allowed, and an update with one writes nothing.
+  A property that a change sets to an empty group is a write of that property: it erases the group the record holds, and
+  every check, the state an approval is bound to and the page MUST treat it as a write of the whole group. On the HTTP
+  mapping, a create that gives its record both at the top level of the request body and in `records`, an empty `records`
+  included, MUST be refused with `invalid_input` at step 2.
 
 ### 5.1 Optional members
 
 An operation MAY use these members. The server documents which, per operation. Covered operations are experimental in this draft (Section 12). A server need not offer covered operations (S67). A server whose operations use neither member and copy no value derived from record state has no approval contexts and no check that a record is unchanged between approval and write; S60, S63 to S65 and S77 still apply to it, and S71 says what its approval pages tell the approver.
 
-An operation that upserts, updates relative to the current value, finds its record by a key other than its identifier, or selects records by a query depends on record state. The server MUST treat it as covered and give it `preconditions` or `resolved` as fits, and S72 applies where it evaluates record contents to find its target. An operation that resolves a related record by a key, such as a company by its domain name, copies a value derived from record state and is covered, and S72 applies to that lookup. A delete or an association by identifier is covered only if it uses `preconditions`. A create that carries a uniqueness key and is refused as a duplicate when repeated is not an upsert: it either creates or is refused, and is not covered for that reason. Refusing a duplicate does not by itself make a repeat the same write under S25: that depends on the system of record keeping the identity of the original write across retries, keyed as S25 requires, whatever the kind of operation.
+An operation that upserts, updates relative to the current value, finds its record by a key other than its identifier, or selects records by a query depends on record state. The server MUST treat it as covered and give it `preconditions` or `resolved` as fits, and S72 applies where it evaluates record contents to find its target. An operation that resolves a related record by a key, such as a company by its domain name, copies a value derived from record state and is covered, and S72 applies to that lookup. A delete or an association by identifier is covered only if it uses `preconditions`. A create that carries a uniqueness key and is refused as a duplicate when repeated is not an upsert: it either creates or is refused, and is not covered for that reason.
 
 | Member | Value |
 |---|---|
-| `preconditions` | An array with one entry per record the change touches: `record` (its identifier) and `state_hash` (S61). The `version` and `absent` members are withdrawn in Draft 0.2 (S62). |
+| `preconditions` | An array with one entry per record the change touches: `record` (its identifier) and `state_hash` (S61); a create whose identifier the system of record assigns has no entry. The `version` and `absent` members are withdrawn in Draft 0.2 (S62). |
 | `resolved` | For an operation that selects records by a query: an object with `count` and `manifest_hash` (S61), for the records the query selects now. |
 
 - S28. Where an operation uses `preconditions`, the server MUST fill them from the record's actual
   state each time it builds the change object, so a record that changed after approval gives a
   different hash and the receipt no longer matches. (The Draft 0.1 clause that refused a create whose record exists and an update whose record is gone as an ordinary conflict is withdrawn; see S64.) It MUST make the write conditional
-  on the preconditions where the system of record supports conditional writes, and otherwise MUST
-  document that the check is not atomic. For a repeat of a consumed request key of a covered
-  operation, see S67 and S69.
+  on the preconditions where the system of record supports this, that is, where the system of record
+  itself refuses the write unless the state that was hashed still holds. A token used for this
+  qualifies under S62 and was read no later than that state. Where an earlier entry of the same
+  request wrote the record, the condition is the state that write left. Where the system of record
+  does not support this for every write the operation can make, the server MUST refuse every request
+  for the operation with `permission_denied`, in the part of step 1 of Section 6 that reads no record state,
+  unless an administrator has enabled the operation in the *checked, not atomic* mode (Section 11.1).
+  This refusal carries no `request_key`. A repeat of a consumed request key that carries no receipt is
+  still answered as S69 states. The server MUST NOT avoid this by leaving `preconditions` out where Section 5.1 requires
+  them. In that mode:
+  (1) After consumption and before its first write to a record, the server MUST read again the state
+  the precondition binds, and MUST NOT write to the record where that state differs from the one that
+  was hashed. One check serves every entry of the request that names the record. S64 states the bound
+  and what follows where the check does not complete.
+  (2) From the start of that check until the last of those writes is answered, or the server stops
+  waiting for the answer, the server MUST NOT be checking for, sending or awaiting the answer to any
+  other guarded write to that record, across all instances. This exclusion lasts for all of the
+  request's writes to the record and ends no later than the bound of S64 plus the time the server
+  documents for awaiting the answers to all of them, after which it stops waiting, also where the
+  instance that began it stopped. A check that cannot start within a time the server documents, at most the bound of S64, is
+  a check that did not complete.
+  (3) The server MUST document that the check is not atomic with the write. In the server-issued
+  profile the approval page MUST say that the record is checked again just before the write and that
+  a change made after that check is not detected.
+  (4) When the mode stops being enabled, also where that setting, or every setting, cannot be read (S81), every pending and approved record of the operation in the accounts concerned is closed as
+  superseded and never matched again (S84), and its page says that a setting changed. The first
+  atomic step that finds the mode off does this, the consumption transaction and the display of a page
+  of such a record included, also where the request is refused: it is an effect of the setting, not of
+  a `decline` or `cancel` the request carries (S30). The refusal of an administrator's action on the
+  administrative surface, for whatever reason, is such a step. Until the mode is enabled again the server MUST
+  NOT create, approve or consume an approval record of the operation, also for a request whose
+  verification began before and which S13 would otherwise let complete; such a request is refused with
+  `permission_denied`, as above.
+  With or without this mode, an entry that is not written after consumption, because the system of
+  record found the condition not met or because the check found a difference, is `conflict` where the
+  server can establish that reason, as S64 provides.
 - S29. Where an operation uses `resolved`, the server MUST run the query each time it builds the change
   object, so a selection that changed after approval gives a different hash. It MUST then write to
   exactly the identifiers it hashed, without running the query again, and MUST refuse a selection
-  larger than its documented limit with `selection_limit`. This is the one case where the write is defined by the change
-  object and not by the arguments alone. For a repeat of a consumed request key of a covered
+  larger than its documented limit with `selection_limit`. S28 applies to such an operation also where
+  it uses no `preconditions`: the state bound for each selected record is that it meets the condition
+  by which the query selected it, and the check of S28(1) evaluates that condition on the record's own
+  state as read and does not run the query again. An operation whose selection of a record depends on
+  anything other than that record's own state, such as an order, a limit in the query or another
+  record, MUST NOT be offered in the mode, so S28 refuses it where the system of record cannot make
+  its writes conditional. An operation that uses `resolved` is the one case where the write is defined by the change object and not by the arguments alone. For a repeat of a consumed request key of a covered
   operation, see S67 and S69.
 
 - S61. `state_hash` and `manifest_hash` MUST be computed as HMAC-SHA-256 under a secret key held only by the server, over the RFC 8785 serialization of the values below, encoded as base64url without padding.
@@ -191,7 +247,7 @@ An operation that upserts, updates relative to the current value, finds its reco
 
 - S62. An entry of `preconditions` has exactly two members, `record` and `state_hash`. The members `version` and `absent` of Draft 0.1 are withdrawn; their cases are the `version` and `absent` kinds of S61. For a record that does not exist, the server MUST use the `absent` kind. For an existing record, the server MAY use the `version` kind only where the system of record changes the token on every write to that record; otherwise, and where the server cannot establish this, it MUST use the `fields` kind. A token qualifies only if every write to the record changes it to a value it has not had before for that record, by any path and to any field, including writes made by automation; a last-modified time that two writes can share does not qualify. Where the `version` kind is used, the answer depends on every field of the record, so S60(a) holds only for a principal that may read the whole record.
 
-- S64. The clause of S28 that a create whose record exists and an update whose record is gone are refused as an ordinary conflict is withdrawn and restated here. Before an approval is consumed, the server MUST NOT refuse for either reason unless S60(a) holds, in which case it MAY, and except where S60(c) requires a step 1 refusal; otherwise it builds the change object, with the `absent` or actual state where the operation uses `preconditions`, and answers as for any other change. After consumption, where the record a create names exists or the record an update names is gone, the write MUST NOT take effect where the system of record offers a conditional write or itself refuses such a write. Where it offers neither, the server MUST check immediately before the write, MUST NOT send the write where that check finds the conflict, and MUST document that the check is not atomic with the write, as S28 allows. The read of record state at step 2 serves as this check only where the server makes no other call to the system of record between it and the write, and documents that consumption falls inside that window; otherwise it checks again after consumption. The server MUST answer `conflict` where it can establish that reason, from the system of record's answer or from its own check; otherwise it answers `execution_failed`, or reports the outcome as unknown (S69(3)) where it cannot tell whether the write took effect. It documents which of these it gives. A record that a create names exists where the system of record would refuse the create as a duplicate, by its identifier or by a uniqueness key the operation documents. A duplicate check the server makes itself, by a uniqueness key the operation documents, is the check before the write that this requirement describes, provided its only effect is that the create is not sent: the server makes it after consumption, documents that it is not atomic with the write, and answers `conflict`. It makes the check before consumption only where it has established, as S72 provides for a query, that the principal may read the key on every record the check can match, that is, over the whole domain the uniqueness key addresses; a check of the named record alone does not establish that. What the approval page tells the approver about an existing record is governed by S53 and is not a check before consumption in this sense. A search whose result changes what is written makes the operation covered (Section 5.1). Where the operation uses `preconditions`, in the server-issued profile the approval page MUST tell the approver that the record is missing or already exists, subject to S53. This requirement applies to every guarded operation, whether or not it uses `preconditions`, and does not make an operation covered (S67).
+- S64. The clause of S28 that a create whose record exists and an update whose record is gone are refused as an ordinary conflict is withdrawn and restated here. Before an approval is consumed, the server MUST NOT refuse for either reason unless S60(a) holds, in which case it MAY, and except where S60(c) requires a step 1 refusal; otherwise it builds the change object, with the `absent` or actual state where the operation uses `preconditions`, and answers as for any other change. After consumption, where the record a create names exists or the record an update names is gone, the write MUST NOT take effect where the system of record offers a conditional write or itself refuses such a write. Where it offers neither, the server MUST check immediately before the write, MUST NOT send the write where that check finds the conflict, and MUST document that the check is not atomic with the write. The read of record state at step 2 serves as this check, never as that of S28(1), only where the server makes no other call to the system of record between it and the write, and documents that consumption falls inside that window; otherwise it checks again after consumption. A check that this requirement, S28 or S78 places before the write completes only where every read it needs was answered; that a record does not exist is an answer. Where the check for an entry does not complete, or where more time than a bound the server documents, at most 5 seconds, has passed since the server sent the first read of that check, the server MUST NOT start sending the entry's write, and the entry is `not_sent` (S77), whatever the check found. The same bound applies where the read of step 2 serves as the check. The approval stays consumed and a grant stays charged. Where no entry is a success, the request's outcome is `misdirected` where any entry's is, otherwise unknown where any entry's is, otherwise `conflict` where any entry's is, and otherwise `execution_failed`. S60(i), and the rule of S67 for a read that does not complete, apply only before consumption. The server MUST answer `conflict` where it can establish that reason, from the system of record's answer or from its own check; otherwise it answers `execution_failed`, or reports the outcome as unknown (S69(3)) where it cannot tell whether the write took effect. It documents which of these it gives. A record that a create names exists where the system of record would refuse the create as a duplicate, by its identifier or by a uniqueness key the operation documents. A duplicate check the server makes itself, by a uniqueness key the operation documents, is the check before the write that this requirement describes, provided its only effect is that the create is not sent: the server makes it after consumption, documents that it is not atomic with the write, and answers `conflict`. It makes the check before consumption only where it has established, as S72 provides for a query, that the principal may read the key on every record the check can match, that is, over the whole domain the uniqueness key addresses; a check of the named record alone does not establish that. What the approval page tells the approver about an existing record is governed by S53 and is not a check before consumption in this sense. A search whose result changes what is written makes the operation covered (Section 5.1). Where the operation uses `preconditions`, in the server-issued profile the approval page MUST tell the approver that the record is missing or already exists, subject to S53. This requirement applies to every guarded operation, whether or not it uses `preconditions`, and does not make an operation covered (S67).
 
 - S72. An operation that selects its target records by evaluating a predicate or a query, including
   one on the record identifier alone, or that finds its target record by a key other than the record
@@ -215,7 +271,7 @@ An operation that upserts, updates relative to the current value, finds its reco
   for a duplicate, by identifier or by a uniqueness key, is a constraint at the time of the write under
   S64 and is not an evaluation under this requirement. For example: an update whose filter is a predicate the server evaluates over the identifier field is a query on the identifier; an update that takes a list of identifiers as its target names its records; an update of record R names its record; an upsert by identifier names its record and is covered through `preconditions`, not through this requirement.
 
-- S78. Where the system of record resolves the identifier a request names to a record with another identifier, the write MUST NOT change that other record, to the extent S64 grades: it MUST NOT take effect where the system of record offers a write conditional on the identifier or itself refuses; otherwise the server MUST read the named record immediately before the write, for every guarded operation that names a record identifier, covered or not, under a person's approval or a grant, MUST NOT send the write where the identifier returned differs from the identifier named, and MUST document that the check is not atomic with the write. The read of record state at step 2 serves as this check only as S64 provides. A server whose system of record resolves identifiers this way MUST document it and MUST compare, on every read of record state and on the read this requirement adds before a write, the identifier returned with the identifier named, both in a canonical form it documents that does not depend on record state. After consumption, where the write was not sent or was refused, a create or an upsert is answered as S64 provides for a create whose record exists, and an update, a delete or an association as for an update whose record is gone. Before consumption the answer to a principal that may not read for an identifier that resolves to another record MUST be the answer for an identifier that names no record (S60(c), S64). In the server-issued profile, where the page shows record values to a person permitted to see them (S53) and the identifier resolves to another record, the page MUST say so and MUST NOT offer that person approval or a grant; any other person is shown nothing from the record. For a covered operation the server MUST use the `absent` kind (S61, S62) for an identifier that resolves to another record, so an approval given before the resolution is stale (S68(3)). The result does not carry the identifier it resolves to unless S77 permits it. Where a read the server makes shows that the identifier of a record the request only refers to resolves to another record, the server MUST NOT send the write; after consumption it answers `execution_failed` as S65 provides, and before consumption a non-reader is answered as for any other change. Where the system of record does not reveal the resolution on a read and offers no write conditional on the identifier, the comparison cannot find it; the server MUST document that a write through such an identifier can change the other record (Section 2). Where the write permission is scoped by record, the server MUST establish at step 1 whether the named identifier resolves to another record and treat one that does as a missing record under S60(c). Where the check is not atomic and the answer to the write shows that it took effect on another record, the server MUST record in the audit record that the write was applied and to which identifier, and MUST report that entry's outcome as `misdirected`: the write took effect, on a record other than the one named. It tells the principal that the record named should be checked and MUST NOT return the other identifier unless S77 permits it. Where the server shows outcomes to the approver, it shows this one.
+- S78. Where the system of record resolves the identifier a request names to a record with another identifier, the write MUST NOT change that other record, to the extent S64 grades: it MUST NOT take effect where the system of record offers a write conditional on the identifier or itself refuses; otherwise the server MUST read the named record immediately before the write, for every guarded operation that names a record identifier, covered or not, under a person's approval or a grant, MUST NOT send the write where the identifier returned differs from the identifier named, and MUST document that the check is not atomic with the write. S64 states the bound of this read and what follows where it does not complete. The read of record state at step 2 serves as this check only as S64 provides. A server whose system of record resolves identifiers this way MUST document it and MUST compare, on every read of record state and on the read this requirement adds before a write, the identifier returned with the identifier named, both in a canonical form it documents that does not depend on record state. After consumption, where the write was not sent or was refused, a create or an upsert is answered as S64 provides for a create whose record exists, and an update, a delete or an association as for an update whose record is gone. Before consumption the answer to a principal that may not read for an identifier that resolves to another record MUST be the answer for an identifier that names no record (S60(c), S64). In the server-issued profile, where the page shows record values to a person permitted to see them (S53) and the identifier resolves to another record, the page MUST say so and MUST NOT offer that person approval or a grant; any other person is shown nothing from the record. For a covered operation the server MUST use the `absent` kind (S61, S62) for an identifier that resolves to another record, so an approval given before the resolution is stale (S68(3)). The result does not carry the identifier it resolves to unless S77 permits it. Where a read the server makes shows that the identifier of a record the request only refers to resolves to another record, the server MUST NOT send the write; after consumption it answers `execution_failed` as S65 provides, and before consumption a non-reader is answered as for any other change. Where the system of record does not reveal the resolution on a read and offers no write conditional on the identifier, the comparison cannot find it; the server MUST document that a write through such an identifier can change the other record (Section 2). Where the write permission is scoped by record, the server MUST establish at step 1 whether the named identifier resolves to another record and treat one that does as a missing record under S60(c). Where the check is not atomic and the answer to the write shows that it took effect on another record, the server MUST record in the audit record that the write was applied and to which identifier, and MUST report that entry's outcome as `misdirected`: the write took effect, on a record other than the one named. It tells the principal that the record named should be checked and MUST NOT return the other identifier unless S77 permits it. Where the server shows outcomes to the approver, it shows this one.
 
 ## 6. Verification
 
@@ -239,6 +295,7 @@ Every failure is a refusal: the write does not run. A profile may meet a step by
 6. Check that the approval is for this server. Otherwise refuse with `approval_invalid`.
 7. Check the times: not issued in the future, not expired, and a lifetime within the server's
    maximum, each within the allowed skew. Otherwise refuse with `approval_expired`.
+   In the server-issued profile, see S27 and S67.
 8. Check that the approved change hash equals the computed one. Otherwise refuse with
    `approval_mismatch`. For a covered operation in the server-issued profile, see S68(3).
 9. Check that the account allows this approver type for this operation. Otherwise refuse with
@@ -257,7 +314,7 @@ Every failure is a refusal: the write does not run. A profile may meet a step by
 
 ## 7. Refusals
 
-A refusal carries an `approval` object. `error` is always present. `change_hash` is present whenever the server computed one, except as S63 provides, so not after a refusal under S3. For `approval_required` the object also has `audience`, `operation`, `approver_types`, `max_lifetime` (seconds) and, where S63 permits, `change`: the change object as the server built it. For a covered operation, `request_key` is present where S67 provides. Each profile adds its own members. Later drafts may add members to the `approval` object. A client ignores a member it does not know and treats an `error` value it does not know as a refusal.
+A refusal carries an `approval` object. `error` is always present. `change_hash` is present whenever the server computed one, except as S63 provides, so not after a refusal under S3. For `approval_required` the object also has `audience`, `operation`, `approver_types` (the types allowed for the operation requested, by its own setting where it has one), `max_lifetime` (seconds) and, where S63 permits, `change`: the change object as the server built it. For a covered operation, `request_key` is present where S67 provides. Each profile adds its own members. Later drafts may add members to the `approval` object. A client ignores a member it does not know and treats an `error` value it does not know as a refusal.
 
 ```json
 { "error": "approval_required", "change_hash": "9UVEfyojuhKYMbk1pgjL1_U-H2oYAxLEg7uJ4SnfNjc",
@@ -271,7 +328,7 @@ The `change` member is left out of this example.
 |---|---|---|
 | `approval_required` | No approval for this change. | Both |
 | `approval_invalid` | Malformed, unregistered issuer or key, or another server. | Both |
-| `approval_expired` | Not yet valid, expired, or too long a lifetime. | Both |
+| `approval_expired` | Not yet valid, expired, or too long a lifetime. | Signed receipts |
 | `approval_mismatch` | Approval for a different change. | Signed receipts |
 | `approval_used` | Already consumed. | Both |
 | `approver_not_authorized` | Approver type or issuer not allowed here. | Both |
@@ -280,20 +337,21 @@ The `change` member is left out of this example.
 | `approval_denied` | A person denied this change. | Server-issued |
 | `approval_cancelled` | A client `decline` cancelled the approval, or the request carried a `decline` or a `cancel` in one of the cases for which S30 gives this answer; `client_action` and `approval_stands` say which (S30, S92). | Server-issued |
 | `approval_limit_reached` | Too many open approval requests. | Server-issued |
-| `permission_denied` | The credential may not make this request: a refusal at step 1 of Section 6, including under S60(c) and S72. No change hash, no `change`, no approval link, and nothing that depends on record state the principal may not read. | Both |
+| `permission_denied` | The credential may not make this request: a refusal at step 1 of Section 6, including under S28, S60(c) and S72. No change hash, no `change`, no approval link, and nothing that depends on record state the principal may not read. | Both |
 | `invalid_input` | The request cannot be hashed (S3), or is invalid for a reason that does not depend on record state the principal may not read (S65). Its `message` names what was invalid. Where properties the request sets are invalid, its `invalid` member lists them as JSON Pointers. No change hash, no approval link. | Both |
-| `conflict` | The record a create names exists, or the record an update names is gone. Before approval only where S60(a) holds, otherwise only after consumption (S64). Carries `change_hash` except as S68(1) provides. | Both |
+| `conflict` | The record a create names exists, or the record an update names is gone. Before approval only where S60(a) holds, otherwise only after consumption (S64). After consumption also where the condition or the check of S28 was not met. For every guarded operation the `message` says which cause it was (the record exists, is gone or changed) only where S60(a) holds, and is otherwise the same for every cause. Carries `change_hash` except as S68(1) provides. | Both |
 | `execution_failed` | The write was refused or failed after the approval was consumed (S65). Carries `change_hash` except as S68(1) provides. Its `message` names a record-state reason only where S60(a) holds. | Both |
 | `selection_limit` | The selection is larger than the documented limit (S29); reached only by a principal for which S72 holds. | Both |
 
 In the server-issued profile a request whose hash matches no approval is answered `approval_required`,
-so `approval_mismatch` (step 8 of Section 6) arises only where a receipt is presented.
+so `approval_mismatch` (step 8 of Section 6) arises only where a receipt is presented. The same holds
+for `approval_expired` (step 7): an approval of that profile that fails a time check is answered as no
+approval (S27, S67).
 
 **Recorded outcomes.** An answer under S69(2), S69(3), S69(5) or S80 carries the member
 `recorded_outcome`, an object with these members: `outcome`, one of the outcomes of S77; `at`, the time
-recorded for it, in seconds since the epoch; `sent_now`, always `false`, because no new write is sent;
-`sent_again`, present and `true` only where the server sent the same write again under S25; and
-`message`, which says the same in plain words. In a result, `recorded_outcome` is a member of the result.
+recorded for it, in seconds since the epoch; `sent_now`, always `false`, because a request answered
+this way sends nothing; and `message`, which says the same in plain words. In a result, `recorded_outcome` is a member of the result.
 Where the recorded outcome is `conflict` or `execution_failed`, the answer is a refusal whose `error` is
 that value, and `recorded_outcome` is a member of its `approval` object (S80).
 
@@ -325,7 +383,7 @@ that value, and `recorded_outcome` is a member of its `approval` object (S80).
 
 - S63. A refusal carries `change_hash` where the server computed one, except as S66 and S68(1) provide; `invalid_input` arises before a hash is computed and carries none. Only an `approval_required` refusal carries `change`. Where the operation is covered (S67), the refusal includes `change` only where S60(a) holds for every field and record involved; otherwise it MUST omit `change` entirely and MUST NOT return a change object with members removed. For an operation that is not covered, `change` is always included. The sentence of Draft 0.1 Section 7 that `approval_required` carries the full change object is withdrawn.
 
-- S65. Before an approval is consumed, the server returns `invalid_input` only for reasons that follow from the request, the operation's schema and the server's configuration. A validation of the request's input whose outcome depends on record state runs before approval only where S60(a) holds; otherwise it runs after consumption. This does not defer permission checks, approval verification, grant checks (S35, S46) or the selection limit (S29). A write that is refused or fails after consumption, for a reason other than S64, is answered `execution_failed`, except that a request in which at least one entry succeeded is answered `partial` (S77); the approval stays consumed and the audit record shows the failure and its reason. `conflict` and `execution_failed` after consumption are outcomes of the consumed approval, recorded as such (S14, S25), and include no part of a write's result (S17). `conflict` and `execution_failed` are refusals in the sense of S17 and are also recorded as the outcome of the consumed approval. Whether a record a request refers to exists is record state; whether a schema definition it refers to exists is not.
+- S65. Before an approval is consumed, the server returns `invalid_input` only for reasons that follow from the request, the operation's schema and the server's configuration. A validation of the request's input whose outcome depends on record state runs before approval only where S60(a) holds; otherwise it runs after consumption. This does not defer permission checks, approval verification, grant checks (S35, S46) or the selection limit (S29). A write that is refused or fails after consumption, for a reason other than a conflict that S28 or S64 describes, is answered `execution_failed`, except where S64 gives the request another outcome and except that a request in which at least one entry succeeded is answered `partial` (S77); the approval stays consumed and the audit record shows the failure and its reason. `conflict` and `execution_failed` after consumption are outcomes of the consumed approval, recorded as such (S14, S25), and include no part of a write's result (S17). `conflict` and `execution_failed` are refusals in the sense of S17 and are also recorded as the outcome of the consumed approval. Whether a record a request refers to exists is record state; whether a schema definition it refers to exists is not.
 
 ## 8. Consumption and execution
 
@@ -345,8 +403,13 @@ that value, and `recorded_outcome` is a member of its `approval` object (S80).
   Settings are different. A request is verified under one version of the server's settings, the one
   in force when its verification began, and it completes under that version: a setting changed after
   that takes effect for requests whose verification begins afterwards (S84), and a write that
-  completes under the earlier version is not a failure of this requirement, of S66, of S85 or of a step of Section 6. Only an administrator
-  changes settings; the agent cannot. In the same way the time checks of step 7 are those made at verification: a server need not refuse an approval that was within its time when verification began because its expiry passed before consumption, and it MAY check the time again inside the consumption transaction and handle the request again from step 1. A server MAY instead apply a changed setting to a request in
+  completes under the earlier version is not a failure of this requirement, of S29, S61 or S85, of S66
+  for a request already matched to a grant, or of a step of Section 6. S28(4) and S66 otherwise stop a
+  request in flight: a consumption transaction that finds the mode off, or the condition of S66
+  holding, closes the records and refuses as they state, whatever version the request was verified
+  under. The checks above, the charge to a grant's counter (S18) and the checks
+  S35 makes of a grant, S46 and the grant limits under the settings then in force included, stay inside the
+  transaction. Only an administrator changes settings; the agent cannot. In the same way the time checks of step 7 are those made at verification: a server need not refuse an approval that was within its time when verification began because its expiry passed before consumption, and it MAY check the time again inside the consumption transaction and handle the request again from step 1. A server MAY instead apply a changed setting to a request in
   flight: it finds inside the consumption transaction that the settings version differs from the one
   the request was verified under and handles the request again from step 1, within the same bound.
   A server that does so documents it. Record state in the system of record is not part of this
@@ -357,26 +420,27 @@ that value, and `recorded_outcome` is a member of its `approval` object (S80).
 - S15. If the consumption store or the issuer registry is unavailable, or no source of keys for the
   issuer can be reached and no valid cached key exists, the server MUST refuse with
   `approval_unavailable` (fail closed). A key identifier that is still unknown after the one permitted
-  refresh is not this case; it is `approval_invalid`.
-- S25. The server MUST execute a consumed receipt's write at most once. If the outcome of the write is
-  unknown (a lost response, a crash), the server MUST NOT send it again unless the system of record
-  treats the repeat as the same write, keyed by the receipt identifier. A write lost before it was sent
-  needs a new approval. After a batch that partly failed, the failed items are a new change with a
-  new hash. Where the outcome is unknown and the system of record offers no way to treat a repeat as the same write, the server MUST NOT send the write again and answers that the outcome is unknown.
+  refresh is not this case; it is `approval_invalid`. For a refresh that brings a key with a private or
+  symmetric member, see S26.
+- S25. The server MUST execute a consumed receipt's write at most once. A write whose outcome is
+  unknown (a lost response, a crash) MUST NOT be sent again, also where the system of record would
+  treat the repeat as the same write: the server answers that the outcome is unknown, and a write
+  still wanted needs a new approval, as does a write lost before it was sent. After a batch that
+  partly failed, the failed items are a new change with a new hash.
 
 - S69. Identical requests after consumption. (Item (4) also provides for an operation that is not covered, and S80 applies parts of item (3) to it.) For a covered operation and every principal of it, once an approval has been consumed for a request key, whether the write then succeeded, was answered under S64 or S65, was `misdirected` (S78), or has an unknown outcome, the following hold for as long as the server keeps the consumed record under S13 or S35, a period the server MUST document and which is at least the period S13 or S35 requires:
-  (1) An identical request MUST NOT execute, MUST NOT match a grant, and MUST NOT open an approval record, except that (3) governs an unknown outcome.
-  (2) Where the outcome is recorded, the answer is that recorded outcome, whether or not record state changed since. The answer MUST identify itself, in a client-visible member named `recorded_outcome` and in its `message`, as the recorded outcome of an earlier attempt and give the time recorded for it: the time of the execution, or the time of consumption where the write was never sent. It MUST NOT imply that a new write occurred or that current record state was checked, and it MUST say that nothing was sent now and that a new write needs a new value of the distinguishing argument of item (4). It SHOULD give the time until which an identical request is answered this way.
-  (3) Where the outcome is unknown, S25 applies unchanged: the server does not send the write again unless the system of record treats the repeat as the same write, in which case it MAY send it as S25 provides, and its answer then says that the write was sent again and gives the outcome. Otherwise the answer says that the outcome is unknown and that a write still wanted is sent as a new intended write. An unknown-outcome answer becomes the recorded outcome when the server learns the outcome of that execution; record state read afterwards MUST NOT decide that change. Where the system of record offers no way to learn the outcome, the answer stays unknown for as long as the consumed record is kept. This is expected. A consumed record whose outcome is unknown MUST be kept for at least a period the server documents, which MUST NOT be shorter than the bound the system of record states for completing a write, or, where it states none, a period the server documents as its assumption, and never shorter than the period it documents under S13 or S35. While the server holds that record, the approval page for a request that differs only in the distinguishing argument MUST say that an earlier write's outcome is not known.
-  (4) A covered operation MUST accept, and MUST NOT require, an argument named in its documentation whose only effect is to distinguish one intended write from another. Its name SHOULD be `change_tag`; a server that uses another name MUST document it for each operation. It is part of `arguments` and is hashed, so a different value, or its absence, gives a different change hash and request key: a request without it and a request with it are different requests. It is not an approval field. The clause of S4 that the server executes exactly the arguments it hashed does not extend to this argument: the server MAY leave it out of the call to the system of record, and it MUST NOT change what the write does. For grants it is not a selector, a field or a record identifier: the server MUST leave it out when it derives a grant's terms and when it matches a grant (S32, S34, S47, S48), and its presence MUST NOT cause "no match". The approval page MUST tell the approver when a request from the same principal in the same account that differs only in this argument was denied, cancelled or consumed and the server still holds that record. An operation that is not covered MAY accept the distinguishing argument, and MUST accept it where the operation offers grants, because S35 keeps a consumed record for as long as a grant could match. This item then applies to that operation in full, with the change hash in place of the request key: a different value, or its absence, gives a different change hash, so the request finds no consumed record and is answered as a new change; the argument is left out when a grant's terms are derived and when a grant is matched; the server MAY leave it out of the call to the system of record; and, in the server-issued profile, the approval page gives the same notice.
+  (1) An identical request MUST NOT execute, MUST NOT match a grant, and MUST NOT open an approval record.
+  (2) Where the outcome is recorded, the answer is that recorded outcome, whether or not record state changed since. The answer MUST identify itself, in a client-visible member named `recorded_outcome` and in its `message`, as the recorded outcome of an earlier attempt and give the time recorded for it: the time of the execution, or the time of consumption where the write was never sent. It MUST NOT imply that a new write occurred or that current record state was checked, and it MUST say that nothing was sent now and that a new write needs a new value of the distinguishing argument of item (4).
+  (3) Where the outcome is unknown, the write is not sent again (S25). The answer says that the outcome is unknown, that nothing was sent now and that a write still wanted is sent as a new intended write. An unknown-outcome answer becomes the recorded outcome when the server learns the outcome of that execution; record state read afterwards MUST NOT decide that change. Where the system of record offers no way to learn the outcome, the answer stays unknown for as long as the consumed record is kept. This is expected. A consumed record whose outcome, or that of an entry, is unknown MUST be kept for at least a period the server documents, which MUST NOT be shorter than the bound the system of record states for completing a write, or, where it states none, a period the server documents as its assumption, and never shorter than the period it documents under S13 or S35. While the server holds that record, the approval page for a request that differs only in the distinguishing argument MUST say that an earlier write's outcome is not known.
+  (4) A covered operation MUST accept, and MUST NOT require, an argument named in its documentation whose only effect is to distinguish one intended write from another. Its name SHOULD be `change_tag`; a server that uses another name MUST document it for each operation. It is part of `arguments` and is hashed, so a different value, or its absence, gives a different change hash and request key: a request without it and a request with it are different requests. It is not an approval field. The clause of S4 that the server executes exactly the arguments it hashed does not extend to this argument: the server MAY leave it out of the call to the system of record, and it MUST NOT change what the write does. For grants it is not a selector, a field or a record identifier: the server MUST leave it out when it derives a grant's terms and when it matches a grant (S32, S34, S47, S48), and its presence MUST NOT cause "no match", except where S34 forbids a match because of another request. The approval page MUST tell the approver when a request from the same principal in the same account that differs only in this argument was denied, cancelled or consumed and the server still holds that record. An operation that is not covered MAY accept the distinguishing argument and MUST NOT require it. It MUST accept the argument where the operation offers grants, because S35 keeps a consumed record for as long as a grant could match, and where the operation can create a record, because two creates with the same arguments can both be intended. The documentation of the argument MUST say that a request sent again for the same write keeps the argument as it was, present or absent, and that a new value asks for another write. This item then applies to that operation in full, with the change hash in place of the request key: a different value, or its absence, gives a different change hash, so the request finds no consumed record and is answered as a new change; the argument is left out when a grant's terms are derived and when a grant is matched; the server MAY leave it out of the call to the system of record; and, in the server-issued profile, the approval page gives the same notice.
   (5) While the server knows that the execution for a consumed approval is still in progress, an identical request MUST NOT execute and is answered that the earlier request is in progress, that this request sent nothing, and that the client should ask again. That answer is a result, not a refusal, and its recorded outcome is `in_progress` (Section 7). Where the server can no longer tell whether that execution is running, item (3) applies.
   For a covered operation, this requirement applies in place of the clause of S14 on a same change hash, and in place of grant matching under S34 and S35 for a request that repeats a consumed request key. An answer under this requirement identifies the stored approved change; it MUST NOT describe current record state. The rules on which members a refusal or result may carry (S63, S68(1)) are unchanged, so any `change` or `change_hash` such an answer may carry is that of the stored change, and this requirement adds no member that those rules forbid.
 
-- S77. The result of a write, and a recorded outcome returned under S14 or S69(2), MUST NOT carry content read from the system of record unless the server has established, as S60 defines, that the principal may read it. Text that the system of record returns in an error, such as a message or a description of a conflict, is content read from the system of record. A result MAY carry the outcome, which is one of success, `conflict`, `execution_failed`, unknown, `not_sent`, `misdirected` (S78), `in_progress` (S69(5), S80) or `partial`, for the request and for each record entry the client sent, the identifiers and values as the client sent them (not a value the server derived from record state), the identifier of a record, where the server can establish that this write created it, and what the server holds itself: the grant text of S36, `request_key`, and the members S69 requires. This applies to every guarded operation, under a person's approval or a grant. `not_sent` means the server did not send that entry's write, for a reason other than that entry's own condition under S64 or S65. `partial` is an outcome of the request as a whole, never of an entry: at least one entry succeeded and at least one did not. A request with that outcome is answered with a result, not a refusal, which carries each entry's outcome. The request's outcome is `execution_failed` only where no entry succeeded. Where the server sends nothing for a request because another entry failed its check, the other entries are `not_sent`. An outcome MAY carry a reason from a closed list the server documents. A reason MUST be derived only from the transport, from the server's own handling, from the bare fact that the system of record rejected the entry, which gives one and the same reason whatever the status, category or text of the answer, or from a status of the system of record that is independent of any record, such as a rate limit or an outage, and that the server documents as such; a status that tells whether a record exists, is a duplicate, conflicts or failed validation is not independent of any record, whatever the documentation says; it MUST NOT be derived from record contents or from text the system of record returned. A record that is not found has no reason of its own: a named record is answered as S64 provides and a record the request only refers to as S65 provides. An identifier returned by the system of record MUST be checked against a format the server derives from that system's own identifier rules, a pattern its real identifiers satisfy, and documents with that derivation, with a bounded length and character set, before it is returned or placed in a `message`. An identifier that does not conform MUST NOT be returned or placed in any text; the result says that the identifier was withheld, and where the server cannot otherwise tell that the write took effect, the outcome for that record is reported as unknown (S69(3)). A conforming identifier is still data from the system of record, not an instruction.
+- S77. The result of a write, and a recorded outcome returned under S14 or S69(2), MUST NOT carry content read from the system of record unless the server has established, as S60 defines, that the principal may read it. Text that the system of record returns in an error, such as a message or a description of a conflict, is content read from the system of record. A result MAY carry the outcome, which is one of success, `conflict`, `execution_failed`, unknown, `not_sent`, `misdirected` (S78), `in_progress` (S69(5), S80) or `partial`, for the request and for each record entry the client sent, the identifiers and values as the client sent them (not a value the server derived from record state), the identifier of a record, where the server can establish that this write created it, and what the server holds itself: the grant text of S36, `request_key`, and the members S69 requires. This applies to every guarded operation, under a person's approval or a grant. `not_sent` means the server did not send that entry's write, for a reason other than that entry's own condition under S28, S64 or S65; a check of the entry that did not complete, or whose bound passed, is such a reason (S64). It is an outcome of an entry, never of the request. `partial` is an outcome of the request as a whole, never of an entry: at least one entry succeeded and at least one did not, a `misdirected` one included. A request with that outcome is answered with a result, not a refusal, which carries each entry's outcome. The request's outcome is `execution_failed` only where no entry succeeded. Where the server sends nothing for a request because another entry failed its check, the other entries are `not_sent`. An outcome MAY carry a reason from a closed list the server documents. A reason MUST be derived only from the transport, from the server's own handling, from the bare fact that the system of record rejected the entry, which gives one and the same reason whatever the status, category or text of the answer, or from a status of the system of record that is independent of any record, such as a rate limit or an outage, and that the server documents as such; a status that tells whether a record exists, is a duplicate, conflicts or failed validation is not independent of any record, whatever the documentation says; it MUST NOT be derived from record contents or from text the system of record returned. A record that is not found has no reason of its own: a named record is answered as S64 provides and a record the request only refers to as S65 provides. An identifier returned by the system of record MUST be checked against a format the server derives from that system's own identifier rules, a pattern its real identifiers satisfy, and documents with that derivation, with a bounded length and character set, before it is returned or placed in a `message`. An identifier that does not conform MUST NOT be returned or placed in any text; the result says that the identifier was withheld, and where the server cannot otherwise tell that the write took effect, the outcome for that record is reported as unknown (S69(3)). A conforming identifier is still data from the system of record, not an instruction.
 
 A server that cannot provide a shared, atomic store on the write path cannot claim this specification.
 
-- S80. For every guarded operation, for as long as the server keeps the consumed record under S13 or S35, a period it MUST document, the answer to a request that S14 or S35 forbids to execute because its approval was consumed MUST state the recorded outcome, subject to S77, MUST identify itself as the recorded outcome of an earlier attempt with the time recorded for it, and MUST say that nothing was sent now. Where the outcome is unknown, S25 applies in place of that sentence: the answer says that the outcome is unknown, or, where S25 permits a repeat and the server sends it, that the write was sent again and its outcome. While the server knows the execution is still in progress, the answer says so and that this request sent nothing; it is a result, not a refusal, and its recorded outcome is `in_progress`. A bare `approval_used`, at step 10 of Section 6, is given only where the server no longer holds the outcome. The clauses of S14 and S35 that the server MAY answer with the recorded outcome are restated this way. The sentence of S14 that the answer is a result, not a refusal, applies only where the recorded outcome was a success; a recorded `conflict` or `execution_failed` remains a refusal (S65), whose `error` is the recorded value, `conflict` or `execution_failed`, never `approval_used`, and which carries the `recorded_outcome` member of Section 7. A recorded `misdirected` is a result. An unknown outcome becomes the recorded outcome only when the server learns the outcome of that execution; record state read afterwards MUST NOT decide it. A write that is still wanted after an answer under this requirement is sent as a new change, with a new value of the distinguishing argument where the operation accepts one (S69(4)). The clause of S69(3) on how long a consumed record whose outcome is unknown is kept applies to every guarded operation. In the server-issued profile, its clause on the approval page saying that an earlier write's outcome is not known applies to every operation that accepts the distinguishing argument. An answer under this requirement is a recorded outcome returned under S14 for S60 and S77. For a covered operation S69 applies as well.
+- S80. For every guarded operation, for as long as the server keeps the consumed record under S13 or S35, a period it MUST document, the answer to a request that S14 or S35 forbids to execute because its approval was consumed MUST state the recorded outcome, subject to S77, MUST identify itself as the recorded outcome of an earlier attempt with the time recorded for it, and MUST say that nothing was sent now. Where the outcome is unknown, the answer says so (S25). While the server knows the execution is still in progress, the answer says so and that this request sent nothing; it is a result, not a refusal, and its recorded outcome is `in_progress`. A bare `approval_used`, at step 10 of Section 6, is given only where the server no longer keeps that consumed record, whatever the audit chain still shows. The clauses of S14 and S35 that the server MAY answer with the recorded outcome are restated this way. The sentence of S14 that the answer is a result, not a refusal, applies only where the recorded outcome was a success; a recorded `conflict` or `execution_failed` remains a refusal (S65), whose `error` is the recorded value, `conflict` or `execution_failed`, never `approval_used`, and which carries the `recorded_outcome` member of Section 7. A recorded `misdirected` is a result. An unknown outcome becomes the recorded outcome only when the server learns the outcome of that execution; record state read afterwards MUST NOT decide it. A write that is still wanted after an answer under this requirement is sent as a new change, with a new value of the distinguishing argument where the operation accepts one (S69(4)). The clause of S69(3) on how long a consumed record whose outcome is unknown is kept applies to every guarded operation. In the server-issued profile, its clause on the approval page saying that an earlier write's outcome is not known applies to every operation that accepts the distinguishing argument. An answer under this requirement is a recorded outcome returned under S14 for S60 and S77. For a covered operation S69 applies as well.
 
 ## 9. Approver types
 
@@ -395,7 +459,9 @@ defines no policy language.
   `max_records` and `expires` from the first receipt of a grant and refuse a later receipt that states
   different values. It MUST refuse when the grant has expired or when the records already charged plus
   the records in this change exceed `max_records`. It MUST keep the counter until the grant expires.
-  In the server-issued profile the terms are the ones stored when the grant was made.
+  In the server-issued profile the terms are the ones stored when the grant was made. The grant limits of Section 11.1
+  do not cap a grant made at an organization's issuer: its terms are the issuer's, and the server holds it to the values
+  stored here.
 - S19. The server MUST define, for each guarded operation, how many records a request changes: the
   number of record entries in the request, counted before execution, with a repeated record counted
   each time. A failed execution stays charged. For an update by query the count is `resolved.count`
@@ -416,10 +482,14 @@ fields and the hash chain of [AUDIT-TRAIL]: `record_id`, `timestamp`, `agent_id`
 pointing at the consumption record.
 
 - S24. The consumption record MUST be durable before execution starts (S13), so that a write never
-  exists without it. Each record MUST be linked to the previous one by hash, and the server MUST
-  provide a check that walks the chain and reports the first broken link. The chain head SHOULD be
-  anchored outside the server's control (for example an RFC 3161 timestamp). Without an anchor, a chain
-  cannot detect rewriting by its own writer or the removal of its newest records.
+  exists without it. Each record MUST be linked to the previous one by hash, the server MUST NOT change
+  or remove a record of the chain, and it MUST provide a check that walks the chain and reports the
+  first broken link, a first record that names an earlier one included, or, where there is none, the
+  chain head (the hash of the newest record) and the number of records. Given an earlier head, the
+  check MUST fail where the chain does not contain it. The chain head SHOULD be anchored outside the server's control (for example an RFC 3161 timestamp whose
+  token the organization receives). The chain alone does not show rewriting by its own writer or the
+  removal of its newest records. A check against an anchored head that the server can neither change nor
+  withhold shows both for the records up to that head, and neither for the records after it.
 
 The hash of a predictable change can be guessed, so audit records are as sensitive as the changes.
 
@@ -448,16 +518,23 @@ loosening each do.
 | Pending cap | S27 | a finite value the server documents | finite and documented | a higher cap |
 | Selection limit | S29 | a finite value the server documents | finite and documented | a higher limit |
 | Maximum approval lifetime | S10, S27, S35, S60, S90 | a finite value the server documents, short enough for S90 | finite and documented, at least 2 seconds so `poll_interval` < `max_lifetime` always holds | a longer lifetime |
-| Skew | S10, S84 | the smallest value the server allows, documents as 0 | finite and documented | a larger skew; raising it never revives an approval already expired under the old value |
+| Skew | S10, S84 | the smallest value the server allows, documents as 0 | finite and documented | a larger skew; S84 says what raising it does to an existing approval |
 | Grant record limit | S18, S35 | a finite value the server documents | finite and documented; a tightening applies to existing grants | a higher limit |
 | Grant lifetime | S18, S35 | a finite value the server documents | finite and documented; a tightening applies to existing grants | a longer lifetime |
 | Key cache period | S15, S26 | a finite value the server documents | finite and documented | a longer period |
 | Retention floor | S13, S35, S69, S80 | the period those requirements set: the maximum approval lifetime plus the skew | no shorter than the default and no longer than a documented upper bound | a shorter floor, down to the S13 period; a longer floor is a tightening and is allowed up to the documented upper bound |
 | Read tool answer for a denied record | Section 2 | answered as for an absent record | answered as for an absent record; this draft offers no other answer | none in this draft |
+| Operations offered in the checked, not atomic mode | S28 | none | only operations whose system of record cannot make the write conditional and that S29 does not exclude; the check of S28 runs for each of them | adding an operation |
 | Approver model | S22, S76 | the system of record's answer alone | a documented model under S76 that only narrows S22 | adding a model |
 
 - S81. The server MUST apply each setting of the table within its hard limit. Where a setting is
-  missing or cannot be read, the server MUST apply its default. The administrative surface MUST refuse
+  missing or cannot be read, the server MUST apply its default. Where no setting can be read at all, it MUST instead
+  refuse every guarded request, because under the defaults a covered operation could be handled as one that is not
+  covered: a request for an operation that needs the checked, not atomic mode as S28(4) states, and every other one with
+  `approval_unavailable`, also a repeat that S69 or S80 would answer, since its request key or change hash depends on a
+  setting. Apart from the closing of S28(4), nothing is then created, consumed or charged, and a page records no decision;
+  for listing and revoking grants, see S37.
+  The same holds where no setting can be read when the server starts. The administrative surface MUST refuse
   a value beyond the hard limit, an empty value and an unlimited value, and MUST record the refusal.
 
 ### 11.2 Invariants
@@ -476,23 +553,31 @@ S23 applies to every setting: the agent can never change one.
 - S83. A setting MUST be scoped by account, by operation or by principal, never by record content.
 - S84. Tightening a setting MUST take effect for the next request. The next request is one whose
   verification begins after the change (S13). Loosening a setting MUST NOT revive
-  a denied, cancelled or expired record and MUST NOT widen an existing approval or grant.
+  a denied, cancelled or expired record and MUST NOT widen an existing approval or grant. An approval
+  longer than a tightened maximum lifetime is unusable while that maximum is in force, but lowering the
+  maximum does not itself expire or close it: where the maximum is raised before the server closed or
+  replaced it for a request or a page display, it is usable again. A tightened skew applies to existing approvals too, but
+  raising it again does not make usable an approval that the tightening made unusable; for a signed receipt, of which the
+  server stores nothing before it is consumed, the skew in force at verification applies.
 - S85. A configuration change that alters what a write does (a value fixed by configuration under S4)
   or who may approve (S22, S76) MUST make an existing approval not match. The server records with each
   approval record the configuration in force when it was made, and treats an approval made under other
-  configuration as no approval. This configuration is not part of the change hash. The same holds where the account stops allowing the approver type of an approval that the server keeps a record of (step 9): the record is treated as no approval from the next request on, for as long as the type is not allowed; once the server has closed the record, allowing the type again does not revive it (S84). A grant is not matched while the account does not allow the `grant` type for the operation: the request is then one with no approved record. Where the server keeps a record of such an approval and closes it, the record's page says that a setting changed after the approval, not that the change ran.
+  configuration as no approval. This configuration is not part of the change hash. The same holds where the account stops allowing the approver type of an approval that the server keeps a record of (step 9): the record is treated as no approval from the next request on, for as long as the type is not allowed; once the server has closed the record, allowing the type again does not revive it (S84). A grant is not matched while the account does not allow the `grant` type for the operation: the request is then one with no approved record. Where the server keeps a record of such an approval and closes it for this reason, the record's page says that a setting changed after the approval, not that the change was handled under another one. The page of a record closed at consumption (S35, S68(6)) says what those requirements state, also where this requirement had voided the approval, and MAY add that a setting changed. A refusal at the cap (S27) closes no approval that this requirement voids: where the change is reversed before a request or a page display closes it, it is usable again within its lifetime.
 - S86. Every change of a setting MUST be recorded in the audit chain of Section 10, with who made it,
   when, and the old and new values.
 
 ### 11.4 Deployment record
 
-- S87. The server MUST keep a deployment record: the settings in force, as one JSON object with a
-  member for each setting of the table and for each further setting the server documents. The record
-  MUST state the principal model in force: a credential delegated from a person, a dedicated agent
-  credential with its own scope, or a service account. Its
+- S87. The server MUST keep a deployment record for each account: the settings in force for it, as one
+  JSON object with a member for each setting of the table and for each further setting the server
+  documents. That object MUST also state the principal model in force: a credential delegated from a
+  person, a dedicated agent credential with its own scope, or a service account. The record's
   `config_hash` is the base64url encoding, without padding, of the SHA-256 digest of the RFC 8785
-  serialization of that object. The server MUST carry the `config_hash` in force in every consumption
-  audit record and MUST record each new deployment record in the audit chain.
+  serialization of that object. The server MUST carry in every consumption audit record the
+  `config_hash` of the deployment record the request was verified under (S13). It MUST record each new
+  deployment record, with its account, in the audit chain before it accepts a request under it,
+  including the one in force when the server starts, where it differs from the last one recorded for
+  that account or none was recorded.
 
 ### 11.5 Conformance claims
 
@@ -500,12 +585,15 @@ S23 applies to every setting: the agent can never change one.
   invariant of S82. The conformance tests are run at the default of every setting and again with each
   setting at its hard limit.
 - S89. A deployment does not conform by the values it chooses; it discloses them. A deployment that
-  claims this specification MUST make its deployment record (S87) available to the organization,
-  stating where each setting differs from its default.
+  claims this specification MUST make the deployment record of an account (S87) available to the
+  organization that owns it, stating where each setting differs from its default. With it the server
+  MUST state whether the chain head is anchored outside its control (S24) and, where it is, where an
+  auditor obtains the anchor without the server and the longest time between two anchors while there
+  are new records.
 
 ## 12. Status (informative)
 
-| Part | Status on 2026-12-07 |
+| Part | Status on 2026-12-30 |
 |---|---|
 | Change hash (`v` 2) | One public implementation, the sandbox's, generates and checks 14 vectors. The independent second implementation recorded for Draft 0.1 has not been repeated for `v` 2. |
 | Server-issued flow | One sandbox implementation, run in its default mode and with covered operations turned on. Of conformance tests 1 to 146, 143 pass and 3 cannot be automated on one machine (2 need several server instances, 1 a real browser); none fails and none is reported as not implemented. Conformance tests 190 to 199 all pass. All tests ran against a single server instance. Not exercised live in a client under Draft 0.2; the Draft 0.1 sandbox was, in two clients of one client family. |
@@ -516,12 +604,13 @@ S23 applies to every setting: the agent can never change one.
 | Human security review | None yet. |
 | Independent server implementation | None yet. |
 | Operations that are not covered, in the core and the server-issued profile | The part of Draft 0.2 meant to be implemented first. Specified, and implemented and tested by the sandbox. |
-| Covered operations: the optional members of Section 5.1 and S28, S29, S61, S62, S66 to S70, S72 and S73, with the parts of other requirements that speak of a covered operation | Experimental in Draft 0.2 and in Draft 0.3, as the signed-receipts profile is. Specified, implemented and tested by the sandbox, and likely to change in a later draft. |
+| Covered operations: the optional members of Section 5.1 and S28, S29, S61, S62, S66 to S70, S72 and S73, with the parts of other requirements that speak of a covered operation | Experimental in Draft 0.2, Draft 0.3 and Draft 0.4, as the signed-receipts profile is. Specified, implemented and tested by the sandbox, and likely to change in a later draft. |
 | Draft 0.2 additions (S60 to S80, I5, `v` 2, and the changed and new tests) | Implemented and tested by the sandbox, for operations that are not covered and for covered operations, except S74 and S75: the sandbox's permission source is inside the server, so S74 does not arise, and it signs people in itself rather than through a proxy, so S75 is not implemented. |
 | Settings and deployment record (Section 11.1 to 11.5, S81 to S89) and S90 | Specified, implemented and tested by the sandbox: conformance tests 190 to 199. The `partial` outcome of S77 is covered by conformance test 47. |
 | Draft 0.3 changes (S27, S30, S35, S59, S67, S68, S91 and S92 of the server-issued profile; S4, S13, S64, S69(4), S80, S84, S85 and Section 6 of the core; S5 and S66 of the signed-receipts profile) | Specified, and implemented and tested by the sandbox: conformance tests 220 to 286. Tests 220 to 227 were exercised live in one client, one version (Claude Code 2.1.332, with the author's AI assistant acting as the person), on an earlier state of the draft, before the rules for `cancel` and `decline` were rebuilt. That run was not repeated on the final text. |
+| Draft 0.4 changes (S4, S13, S15, S18, S24, S25, S28, S29, S64, S65, S69, S77, S78, S80, S81, S84, S85, S87, S89 and Section 7 of the core; S27, S30, S33 to S35, S37, S47, S50, S51, S55, S56, S58, S67, S68, S70, S71 and S75 of the server-issued profile; S26, S66 and I3 of the signed-receipts profile) | Specified, and implemented and tested by the sandbox, except S75 and S89: conformance tests 287 to 295, 298 to 300, 310, 312 and 330 to 337, and the earlier tests that changed. Test 301 has no row of its own in the sandbox's run, because its cases are inside other tests. Test 318, for S75, is not automated and is not in the run. The sandbox README states one limit on S28(2): the sandbox does not stop waiting for an answer of its system of record. The final Draft 0.4 text has not been run live in any client. |
 
-The rows above the last describe the Draft 0.2 sandbox and tests, and their counts are those of the Draft 0.2 run. The Draft 0.3 run of conformance tests 1 to 286 has 283 that pass and 3 that cannot be automated on one machine; none fails and none is reported as not implemented.
+The rows above the last two describe the Draft 0.2 sandbox and tests, and their counts are those of the Draft 0.2 run. The Draft 0.3 run of tests 1 to 286 had 283 that passed and 3 that cannot be automated on one machine. The Draft 0.4 run has 308 tests: 305 pass and 3 (tests 6, 39 and 62) cannot be automated on one machine; none fails and none is reported as not implemented.
 
 The specification, the sandbox and the tests were written by one author working with AI coding and
 review models. Several AI models from different vendors reviewed the drafts. No human other than the
@@ -549,6 +638,10 @@ README.
    settled, a server documents its cap, how long a pending, denied or cancelled record counts toward it
    (S27, S30, S31), and whether anyone can end that wait sooner; any such clearing is an administrative
    action under S23 and is recorded in the audit chain.
+10. A request from a second principal for a write whose outcome is unknown, and a way for an operator
+   to learn the recorded outcome of a request without sending one (Section 2). Should the approval page
+   tell the approver of an identical request of another principal, and how can it do so without
+   telling the requester anything (S60)?
 
 ## References
 
@@ -558,6 +651,122 @@ README.
 - [STUDY] J. Yao, Z. Yang, Z. Wang, Y. Zhou, W. Ye, "When Neither Side Confirms: Destructive Tool Approval Across MCP Servers and Hosts", arXiv:2611.02527, 2026.
 - [AUDIT-TRAIL] draft-sharif-agent-audit-trail-10, 2026-11-17 (individual Internet-Draft, not by this author).
 - RFC 2119, RFC 8174 (key words), RFC 2104 (HMAC), RFC 8785 (JCS), RFC 9457 (Problem Details), RFC 3161 (timestamps).
+
+## Changes from Draft 0.3
+
+Draft 0.4 corrects requirements of Draft 0.3 and states rules that Draft 0.3 left open. It changes no change hash, no
+`state_hash` and no vector, adds no error value and adds no requirement number. It removes one member of a
+result, `sent_again`, with the repeat that member reported (S25). Four changes alter
+what a client or an auditor sees and are listed first.
+
+For an implementer of Draft 0.3: the permission checks, grant matching and the approval page must follow the same
+arguments as the write (S4).
+
+Answers and records that change:
+
+- A write whose outcome is unknown is never sent again (S25, S69(3), S80). Draft 0.3 permitted the
+  server to send it again where the system of record treats the repeat as the same write, keyed by the
+  receipt identifier; that permission is removed.
+- Where the system of record cannot make a write conditional on the preconditions, or on a query still
+  selecting the record (S29), the operation is refused with `permission_denied` unless an administrator offers it in the checked, not atomic mode (S28, Section 11.1). Draft 0.3 let
+  the server write without a condition and document that. In the mode the server reads the bound state again after
+  consumption, sends nothing where it differs, keeps its other guarded writes to the record out of that window, and says
+  on the approval page what the check does not find. Disabling the mode closes pending and approved records and stops a
+  request in flight. A query whose selection of a record depends on more than that record's own state is not offered in
+  the mode (S29).
+- For an operation that is not covered, an approval that lapsed unused no longer blocks a new request until the pending
+  lifetime ends: the next request is handled as one with no approved record, as S67 already provided for a covered
+  operation (S27). The server-issued profile no longer uses `approval_expired`; a client that handled it there now
+  receives `approval_required` with a link, or another answer of a request with no approval. S27 also says that the end of
+  the pending lifetime does not end an approval already given, and S30 that a `decline` cancels such an approval for as
+  long as it passes the time checks.
+- The settings table has a new row, the operations offered in the checked, not atomic mode (Section
+  11.1), so the deployment record has a new member and the content of `config_hash` changes for every
+  existing deployment; its definition does not. There is one deployment record for each account (S87).
+  The first start under Draft 0.4 records a new deployment record, and earlier hashes stay valid for the records that
+  carry them. A consumption record carries the `config_hash` of the deployment record the request was verified under, not
+  the one in force when the record is written.
+
+The write:
+
+- S4 says that the records, fields and kind of write used by the checks, by grant matching and on the page are those of
+  the write, that an argument the operation does not use changes none of them, and that a request that supplies a member
+  the server sets, or lacks one its write uses, is `invalid_input`; I3 follows it. It also says that a property set to
+  an empty group is a write of the whole group, and that a create by the HTTP mapping that gives its record in two forms
+  is `invalid_input`. The object type a request states is compared with the record's own
+  (S47).
+- S64 says what follows where a check before the write does not complete or takes longer than a documented bound of at
+  most 5 seconds: the write is not sent, the entry is `not_sent` and the approval stays consumed. It also says how the
+  request's outcome follows from its entries where none succeeded. The rule that a failed read is `approval_unavailable`
+  applies only before consumption.
+- `conflict` after consumption also covers a condition or a check of S28 that was not met; S65 gave `execution_failed`
+  for it before (S28, S65, Section 7).
+- For every guarded operation the message of a `conflict` names its cause only to a principal that may read (Section 7).
+- S77 says that `not_sent` is an outcome of an entry, never of the request, and that a request with a successful and a
+  `misdirected` entry is `partial`. S69(2) no longer asks for the time until which
+  an outcome is repeated.
+- An operation that is not covered and can create a record must accept the distinguishing argument, and no such
+  operation may require it (S69(4)).
+- A request that differs only in the distinguishing argument from one that is pending, that is approved and not yet
+  consumed, that is denied or cancelled with its lock running, or whose outcome is unknown or still in progress, matches
+  no grant (S34). The pages on which a grant is made and confirmed say what this argument means for it (S33). A grant use also checks, in the step that
+  consumes it, that the change was not consumed meanwhile (S35).
+- At or above the cap of S27 a pending request is still answered as before and a `decline` is still recorded.
+- After a covered approval lapsed a matching grant runs (S67), and `grant_status` is `outside` also for a grant whose type
+  the account does not allow (S56), and for a barred request whatever the state of the grant (S34).
+- The consumption of a grant closes no newer record of the context that holds another state; the request is handled again
+  (S67). A create whose identifier the system of record assigns has no `preconditions` entry (Section 5.1), is offered no
+  grant and matches none (S55).
+
+Approver types and pages:
+
+- S66 and S72 no longer give two answers for one covered query: where the account allows the operation no approver type
+  that the server-issued profile can give, the answer is `approver_not_authorized`, as where the server does not offer
+  that profile. A repeat of a consumed request is still answered with its recorded outcome. When this begins to hold,
+  pending and approved records of the operation in that account are closed, and while it holds no pending record of it
+  is created there and no person's approval of it is consumed, also for a request in flight; a request already matched to
+  a grant completes on a server that completes requests under the settings they were verified with. S66 applies to every server that offers a covered
+  operation (S67). This replaces what "Changes from Draft 0.1" says about it.
+- S85 says that the page of a record closed because the change was consumed under another approval states that, as S35
+  and S68(6) require, also where a setting had voided the approval. That page gives the recorded outcome and no longer
+  says that the change ran. A refusal at the cap does not close an approval that a setting voided.
+- S50 says until when a repeated decision returns the first result.
+- S51 requires a page that offers a decision to show the operation, the account, the principal and every argument in
+  full, and to display differently two names or values that differ in type, in being empty, or in characters that are
+  invisible, blank or change text direction. A page that may not show one of these offers and accepts no decision.
+- Where a request has more than one entry for a record, a page that shows current values shows them at every field that
+  any of those entries sets (S71).
+- Section 7 says that `approver_types` lists the types allowed for the operation requested.
+
+Audit, settings and sign-in assertions:
+
+- The chain check reports a chain whose first records were removed. It also reports the chain head and the number of
+  records and, given an earlier head, fails where the chain does not contain it; S24 says what an anchor shows and what it does not. The anchor stays a SHOULD and is disclosed under S89.
+- S13 adds S29 and S61 to the requirements that a write completing under the settings version it was verified with does
+  not fail, and keeps S66 there only for a request already matched to a grant; the state of an approval and of a grant, S46 and the grant limits included, is still checked at consumption.
+- S80 gives a bare `approval_used` only where the server no longer keeps the consumed record; the chain, which keeps every
+  record, does not count for this.
+- Where no setting can be read at all, every guarded request is refused, a repeat of a consumed one included except as S28
+  states, and no page records a decision (S81). A person can still list and revoke the grants they made (S37). The refusal
+  of an administrator's action closes the records of an operation whose mode is off (S28).
+- An issuer key that carries a private or symmetric member is refused, at registration and at a refresh (S15, S26).
+- A grant issued by an issuer covers one kind of write and one object type, those of the change it was made from,
+  and the issuer issues under it for no other (I3 and Section 7 of the signed-receipts profile).
+- S84 says what follows where a tightened maximum lifetime or a tightened skew is raised again. S18 says that the grant
+  limits of Section 11.1 do not cap a grant made at an organization's issuer.
+- A deployment record is in the chain before the server accepts a request under it (S87). The server does not change or
+  remove records of the chain, so a server that removed old audit records under Draft 0.3 does not meet S24.
+- The bound on the age of a sign-in assertion is at most 24 hours (S75).
+
+Section 2 names four more limits: what this specification leaves open about administrators and sign-in, with what someone
+who can change the server's configuration outside the administrative surface can do; an audit chain from which nothing can
+be erased; a check before the write that is not atomic with it; and names or values that differ only in characters that
+look alike.
+
+Conformance tests 21, 33, 39, 42, 45, 69, 117, 122, 123, 131, 194, 196, 197, 227 to 229, 234, 257, 268, 269, 275, 278 to 280, 284 and 285 changed.
+Tests 287 to 295, 298 to 301, 310, 312, 318 and 330 to 337 are new.
+The setup says what a state name in a test means and which tests need a pending lifetime over one hour, and says how a
+server that serializes requests runs tests at the point before consumption.
 
 ## Changes from Draft 0.2
 
@@ -590,7 +799,7 @@ server's bound, before the refusal.
   lapsed or S85 voids it, and for a covered operation it cancels the open context with it, so that
   the answer to a `decline` does not depend on a page display or show that an approval lapsed (S30).
   A `decline` or `cancel` on a consumed approval whose outcome is unknown never sends the write
-  again, also where S25 would permit a repeat (S30).
+  again, also where Draft 0.3's S25 permitted a repeat (S30).
 - The refusals a request gets before the server looks for an approval (the input check of step 2,
   S5, S66) come first for a request with a `cancel` or `decline` as for any other (S30). A receipt
   presented for a covered operation is refused under S66 whatever the number of receipts, where
@@ -677,7 +886,7 @@ In the server-issued profile, the lockout of S30 and S31 after a cancellation or
 
 In the server-issued profile, S67 now says that an approval context expires no later than its creation plus the pending lifetime in force, so that tightening that setting shortens an existing context at once (S84) instead of only applying to the next context. The sentence that fixed a context's expiry when its first record was created is withdrawn; the creation time is still fixed then.
 
-Under S81 and S84, a setting given when the server starts on an existing database must agree with the value the database stores; a differing value stops the start with a clear message rather than being ignored. A setting that decides how a change object is built, such as `preconditions`, is fixed when the database is created and is not changed on a live database through the administrative surface.
+Under S81 and S84, a documented setting, one outside the table of Section 11.1 included, that is given when the server starts on an existing database must agree with the value the database stores; a differing value stops the start with a clear message rather than being ignored. A setting that decides how a change object is built, such as `preconditions`, is fixed when the database is created and is not changed on a live database through the administrative surface.
 
 In the signed-receipts profile, S66 now says how it and S72 meet for a covered query: where the server offers no server-issued profile for the operation, S66's `approver_not_authorized` is the answer for every request and comes before S72's read-domain check; where it offers the profile, S66 does not apply and S72's `permission_denied` is the only step 1 refusal.
 

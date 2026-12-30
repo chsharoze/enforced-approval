@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { Core, OP, QUERY, COPY } from '../src/core.mjs';
+import { Core, OP, QUERY, COPY, ISSUER, changeObject, hash } from '../src/core.mjs';
+import { jwk } from '../src/receipt.mjs';
 import { Sor } from '../src/sor.mjs';
+import { merge, recordCount } from '../src/fields.mjs';
 import { Issuer } from '../src/issuer.mjs';
 import { ServerIssued } from '../src/server-issued.mjs';
+import { approvalPage } from '../src/pages.mjs';
+import { operationName } from '../src/presentation.mjs';
 const vectors=JSON.parse(readFileSync(new URL('../spec/vectors/vectors.json',import.meta.url)));
 // Milestone 1 (root-cause refactor): one test per corrected reading of a requirement, and
 // one per new single function's key protection. Each names
 // the requirement it checks and the Off hook (VA_MUTATE) it kills. Tests 171 to 189.
+// Test 172: digests of what approvals were bound to at commit e190d1f. They must not change, or no
+// stored approval of such a request would match any more.
+const BOUND_172=[["mXWabH7BPhbFTyAp","wg-wPVb4bPO9tfg8","4zUJKx_JFSFCJOYf","bsaYWkSv262I98c7","tZICdnSn90KaHqfC","2tunEI2s9jTZTyCd","dGTyAf9VZRNyk0op","WZ145PKyDo4M74Sz","Cyhj5hqY_ef78z8O","HxPKYxNHZ-_O6fzV","NCGfMySIEQU8BW3n"],["1OIwuLdyYz9fAIXl","jURw2BLoMUpX12Uh","DImuoicSYWz3984c","vKzHDa_ld_5TvyDt","QsaKgMa25Hd4iQIO","zcd5PahhQUpJHDae","WzDlZYJE-c7SBy_E","dAefPUj0QRGOEyDf","AxuUYroLa2mfh4b7","ZU2AkIkfkJ3yyG1k","lP8F_Bg0KMhNf3xi","8_JzMnXpa-snw1er","zNPOM8Ip1_yo0qPX"]];
 export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,httpCall,sdk}) {
   const KEY=vectors.state_manifest_hmac_key, DEL='mcp:tools/call:delete_records', HTTPOP='http:PATCH:/records';
   const cov=(settings={})=>setup({preconditions:true,stateKey:KEY,...settings});
@@ -32,6 +39,23 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,ht
     return d.recordId?f.pending.decideNamed(token,d.recordId,person,make):make(token);
   };
   const count=(f,sql,...values)=>f.core.db.prepare(sql).get(...values).n;
+  // S4, S22, S60(c): requests whose write sets /notes of rec-EXAMPLE-42 or of a new record,
+  // with one more argument that names another field or record and that the operation does not
+  // use. Every check asks about what is written, never about that argument.
+  const CREATE='mcp:tools/call:create_record',NEW='rec-EXAMPLE-172-new',another=[{id:'rec-EXAMPLE-172-other',properties:{owner:'not-written-172'}}];
+  const select={objectType:'contact',filter:{lifecycle_stage:'lead'}},made={objectType:'contact',id:NEW,properties:{notes:'written-172'}};
+  const misleading=[
+    ['a query with records',cov,QUERY,{...select,set:{notes:'written-172'},records:another}],
+    ['a query with an empty list of records',cov,QUERY,{...select,set:{notes:'written-172'},records:[]}],
+    ...modes.flatMap(([mode,make])=>[
+      ['a create with set, '+mode,make,CREATE,{...made,set:{owner:'not-written-172'}}],
+      ['a create with records, '+mode,make,CREATE,{...made,records:another}],
+      ['a create by the body of a PATCH with set, '+mode,make,HTTPOP,{...made,action:'create',set:{owner:'not-written-172'}}],
+    ]),
+  ];
+  const history=f=>f.core.db.prepare('SELECT record,action,properties FROM history ORDER BY seq').all().map(x=>({...x,properties:JSON.parse(x.properties)}));
+  // Runs every case and reports each one that failed, so one defect does not hide another.
+  const every=items=>{const failures=[];for(const [label,run] of items)try{run();}catch(e){failures.push(label+': '+e.message);}assert.deepEqual(failures,[],'cases that failed');};
   const tests=[
     // 171. S22, S46: a record write scope binds approvers and grant makers.
     // Off: approver-scope-off.
@@ -54,10 +78,18 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,ht
         assert.equal(out.approval?.error,'approval_required',mode+': no grant matches and the normal approval request follows');
         assert.equal(g.count(),0,mode);assert.equal(count(g,'SELECT sum(charged) n FROM server_grants'),0,mode+': nothing is charged');
       }
+      // S22, S53: the person needs the permission on the field that is written, whatever another
+      // argument names. Off: checks-follow-another-argument.
+      every(misleading.flatMap(([label,make,operation,args])=>['write','read'].map(kind=>[label+', no '+kind+' permission on the field',()=>{
+        const f=make();f.sor.fieldPermission(A,'test-person',operation,'/notes',false,kind);
+        const token=ask(f,f.req(args,{operation}));
+        assert.throws(()=>decide(f,token),/permission_denied|expired/,'the person approved a write of a field they may not '+kind);
+        assert.equal(call(f,f.req(args,{operation})).approval?.error,'approval_required');assert.equal(f.count(),0);
+      }])));
     },
     // 172. Section 6 step 1, S60(c): the principal's own field-level write
     // denial is the ordinary step 1 refusal. Off: principal-field-write-unchecked.
-    function principalFieldWriteAtStepOne() {
+    async function principalFieldWriteAtStepOne() {
       for (const [mode,make] of modes) {
         const f=make();f.sor.fieldPermission(A,P,OP,'/owner',false,'write');
         const before=f.sor.reads();
@@ -69,6 +101,254 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,ht
         // A field the principal may write is still asked for approval.
         assert.equal(call(f,f.req({objectType:'contact',action:'update',records:[{id:'rec-EXAMPLE-42',properties:{lifecycle_stage:'customer'}}]})).approval.error,'approval_required',mode);
       }
+      // The field that is written decides, whatever another argument names.
+      // Off: checks-follow-another-argument.
+      every(misleading.flatMap(([label,make,operation,args])=>[
+        [label+', the field written is denied',()=>{
+          const f=make();f.sor.fieldPermission(A,P,operation,'/notes',false,'write');
+          const out=call(f,f.req(args,{operation}));
+          assert.equal(out.approval?.error,'permission_denied','a write of a field the principal may not write');
+          assert.equal(count(f,'SELECT count(*) n FROM pending'),0);
+        }],
+        [label+', nothing is denied',()=>{
+          const f=make(),r=f.req(args,{operation});decide(f,ask(f,r));assert(call(f,r).ok);
+          const record=operation===QUERY?'rec-EXAMPLE-42':NEW;
+          assert.deepEqual(history(f),[{record,action:operation===QUERY?'update':'create',properties:{notes:'written-172'}}],'the write is the one the operation defines');
+        }],
+      ]));
+      // S47: a tool that states its kind of write in its name makes no other kind of write.
+      // Off: kind-of-write-from-another-argument.
+      const target='rec-EXAMPLE-42',source='rec-EXAMPLE-172-src',extra={id:NEW,properties:{notes:'not-written-172'}};
+      every([
+        ...['delete','create'].flatMap(action=>[
+          ['a query with action '+action,cov,QUERY,{...select,set:{notes:'written-172'},action,...extra},{record:target,action:'update',properties:{notes:'written-172'}}],
+          ['a copy with action '+action,cov,COPY,{objectType:'contact',source,target,action,...extra},{record:target,action:'update',properties:{owner:'source-172'}}],
+        ]),
+        ['a delete with action create',()=>setup(),DEL,{objectType:'contact',action:'create',records:[{id:target}]},{record:target,action:'delete',properties:{}}],
+      ].map(([label,make,operation,args,written])=>[label,()=>{
+        const f=make();f.sor.seed(A,source,{owner:'source-172'});
+        const r=f.req(args,{operation});decide(f,ask(f,r));const out=call(f,r);
+        assert(out.ok,JSON.stringify(out));assert.deepEqual(history(f),[written]);
+      }]));
+      // S3, S72: a filter that is not an object names no field, so nothing could be checked.
+      // Off: non-object-member-accepted.
+      every([['x'],'lead',5,null].map(filter=>['filter '+JSON.stringify(filter),()=>{
+        const f=cov();f.sor.seed(A,'rec-EXAMPLE-172-0',{0:'x'});f.sor.fieldPermission(A,P,QUERY,'/0',false,'read');
+        const reads=f.sor.reads(),out=call(f,f.req({...select,filter,set:{notes:'n'}},{operation:QUERY}));
+        assert.equal(out.approval?.error,'invalid_input');assert.equal(f.sor.reads(),reads,'no record was read');
+      }]));
+      // S4, S69(4): the copied value is the server's to fill in. A request that gives one would
+      // have another request key than the approver could see a reason for.
+      // Off: copied-value-from-request.
+      const c=cov();c.sor.seed(A,source,{owner:'source-172'});
+      const given=call(c,c.req({objectType:'contact',source,target,copied_owner:'given-172'},{operation:COPY}));
+      assert.equal(given.approval?.error,'invalid_input','the request gives the value the server copies');
+      assert.equal(count(c,'SELECT count(*) n FROM contexts'),0);
+      // S48: the names a check could miss, one case for each.
+      every([['constructor',{constructor:'n'}],['__proto__',JSON.parse('{"__proto__":"n"}')],['a/b',{'a/b':'n'}],['a~b',{'a~b':'n'}],['a~1b',{'a~1b':'n'}],['',{'':'n'}]].map(([name,properties])=>['a field named '+JSON.stringify(name),()=>{
+        const f=cov(),path='/'+name.replaceAll('~','~0').replaceAll('/','~1');f.sor.defineProperty('contact',name);
+        const r=f.req({objectType:'contact',action:'update',records:[{id:target,properties}]});
+        decide(f,ask(f,r));assert(call(f,r).ok);assert.equal(Object.entries(f.sor.get(A,target).properties).find(([k])=>k===name)?.[1],'n','the field is written under its own name');
+        f.sor.fieldPermission(A,P,OP,path,false,'write');
+        assert.deepEqual(call(f,f.req({...r.args,change_tag:'denied-172'})),denied);
+      }]));
+      // A record whose identifier is a name every JavaScript object has is a record like any
+      // other: its old value is read, and its version is compared. Off: inherited-record-name.
+      every(modes.flatMap(([mode,make])=>['constructor','__proto__'].map(id=>['a record named '+id+', '+mode,()=>{
+        const f=make();f.sor.seed(A,id,{owner:'before-172'});
+        const r=update(f,id,'after-172','t172'),token=ask(f,r);
+        const current=Object.entries(f.pending.page(token,who(),'session-i').current).find(([k])=>k===id)?.[1];
+        assert.deepEqual(current,{owner:'before-172'},'the page has the old value');
+        decide(f,token);const out=call(f,r);assert(out.ok,JSON.stringify(out.approval?.message));assert.equal(f.sor.get(A,id).properties.owner,'after-172');
+      }])));
+      // S47: a grant for one object type writes no record of another type.
+      // Off: object-type-not-compared.
+      every(modes.map(([mode,make])=>['a grant for another object type, '+mode,()=>{
+        const f=make();f.sor.seed(A,'rec-EXAMPLE-172-deal',{name:'before'},'deal');
+        const deal=(id,name)=>f.req({objectType:'deal',action:'update',records:[{id,properties:{name}}]});
+        makeGrant(f,ask(f,deal('rec-EXAMPLE-172-deal','seed-172')));
+        assert(call(f,deal('rec-EXAMPLE-172-deal','granted-172')).ok,'fixture: the grant covers the deal');
+        const before=f.sor.get(A,'rec-EXAMPLE-42'),out=call(f,deal('rec-EXAMPLE-42','not-a-deal-172'));
+        assert.deepEqual(f.sor.get(A,'rec-EXAMPLE-42'),before,'a contact was changed under a grant for deals');
+        assert.equal(out.approval?.error,'conflict');
+      }]));
+      // A value set above a denied field would replace it, in every form it can take.
+      every([['null',null],['a list',[{secret:'n'}]],['an empty group',{}],['a text','n'],['the field',{secret:'n'}],['the field and a sibling',{name:'n',secret:'n'}]].map(([label,profile])=>[label+' above a denied field',()=>{
+        const f=cov();f.sor.fieldPermission(A,P,OP,'/profile/secret',false,'write');
+        assert.deepEqual(call(f,f.req({objectType:'contact',action:'update',records:[{id:'rec-EXAMPLE-42',properties:{owner:'x'}},{id:'rec-EXAMPLE-42',properties:{profile}}]})),denied);
+      }]));
+      // S4: an empty group is written as the page shows it: the group that the record holds is
+      // erased, on every path that writes properties. A write that names no field still changes
+      // nothing. Off: empty-group-keeps-old-group.
+      const group={name:'n-172',email:'e-172',secret:'s-172'},grouped=make=>{const f=make();f.sor.defineProperty('contact','/profile/deep');f.sor.seed(A,target,{lifecycle_stage:'lead',owner:'o',profile:{...group,deep:{a:1}}});f.sor.seed(A,source,{owner:{x:1}});return f;};
+      const change=(records,action='update')=>({objectType:'contact',action,records}),kept={lifecycle_stage:'lead',owner:'o'};
+      const erasing=modes.flatMap(([mode,make])=>[true,false].filter(conditional=>conditional||mode==='default').flatMap(conditional=>[
+        ['an update',OP,change([{id:target,properties:{profile:{}}}]),{...kept,profile:{}}],
+        ['a PATCH',HTTPOP,change([{id:target,properties:{profile:{}}}]),{...kept,profile:{}}],
+        ['a group inside a group',OP,change([{id:target,properties:{profile:{deep:{}}}}]),{...kept,profile:{...group,deep:{}}}],
+        ['a batch that sets the group and then empties it',OP,change([{id:target,properties:{profile:{name:'x'}}},{id:target,properties:{profile:{}}}]),{...kept,profile:{}}],
+        ['a batch that sets another field and then empties the group',OP,change([{id:target,properties:{owner:'p'}},{id:target,properties:{profile:{}}}]),{...kept,owner:'p',profile:{}}],
+        ['a batch that empties the group and then sets another field',OP,change([{id:target,properties:{profile:{}}},{id:target,properties:{owner:'p'}}]),{...kept,owner:'p',profile:{}}],
+        ['a batch that empties the group and then sets a field of it',OP,change([{id:target,properties:{profile:{}}},{id:target,properties:{profile:{name:'x'}}}]),{...kept,profile:{name:'x'}}],
+        ['no field at all',OP,change([{id:target,properties:{}}]),{...kept,profile:{...group,deep:{a:1}}}],
+        ['a create',CREATE,{objectType:'contact',id:NEW,properties:{profile:{}}},{profile:{}},NEW],
+        ...(mode==='covered'?[['a query',QUERY,{...select,set:{profile:{}}},{...kept,profile:{}}]]:[]),
+      ].map(([label,...rest])=>[label+', '+mode+(conditional?'':', no conditional write'),()=>{const f=grouped(make);f.sor.conditional=conditional;return f;},...rest])));
+      const batches=[[{profile:{name:'x'}},{profile:{email:'y'}}],[{profile:{name:'x'}},{profile:{}}],[{profile:{}},{profile:{name:'x'}}],[{owner:'p'},{profile:{}}],[{profile:{}},{owner:'p'}],[{profile:{deep:{}}},{profile:{name:'x'}},{notes:'z'}],[{},{owner:'p'}],[{profile:'text'},{profile:{name:'x'}}]];
+      // What an approval is bound to does not depend on what the page shows beside it: these are the
+      // change hashes and the bound states of the server before the page showed every entry.
+      const boundOf=(f,args,operation=OP)=>{const p=f.core.prepare(f.req(args,{operation}));return hash({change_hash:p.change_hash,preconditions:p.change.preconditions??null,bound:JSON.stringify(p.bound)}).slice(0,16);};
+      const bounds=modes.map(([,make])=>{const f=grouped(make);return [...batches.map(sets=>boundOf(f,change(sets.map(properties=>({id:target,properties}))))),
+        boundOf(f,change([{id:target,properties:{owner:'p'}},{id:NEW,properties:{owner:'p'}}])),boundOf(f,change([{id:target},{id:source}]),DEL),boundOf(f,{objectType:'contact',id:NEW,properties:{owner:'p'}},CREATE),
+        ...(make===modes[1][1]?[boundOf(f,{objectType:'contact',source:target,target:NEW},COPY),boundOf(f,{...select,set:{profile:{}}},QUERY)]:[])];});
+      assert.deepEqual(bounds,BOUND_172,'what an approval is bound to changed');
+      every(erasing.map(([label,make,operation,args,after,id=target])=>['an empty group, '+label,()=>{
+        const f=make(),r=f.req(args,{operation}),token=ask(f,r),d=f.pending.page(token,who(),'session-i');
+        if(JSON.stringify(args).includes('{"profile":{}}')) {
+          assert.match(approvalPage({...d,now:f.now()},'csrf-172'),/New value<\/dt><dd><code class="note">empty group/,'the page shows the write');
+          if(id===target)assert.deepEqual(d.current[target].profile,{...group,deep:{a:1}},'the page has the whole group as the old value');
+        }
+        decide(f,token);assert(call(f,r).ok);assert.deepEqual(f.sor.get(A,id).properties,after);
+      }]));
+      // S71, S53: the old values of a record that a batch names more than once are those at every
+      // path that any of its entries sets, and at no other. Off: old-values-of-one-entry.
+      const views=[{profile:{name:group.name,email:group.email}},{profile:{...group,deep:{a:1}}},{profile:{...group,deep:{a:1}}},{owner:'o',profile:{...group,deep:{a:1}}},{owner:'o',profile:{...group,deep:{a:1}}},{profile:{deep:{a:1},name:group.name},notes:null},{owner:'o'},{profile:{...group,deep:{a:1}}}];
+      every(modes.flatMap(([mode,make])=>batches.map((sets,i)=>['the old values of a batch, '+JSON.stringify(sets)+', '+mode,()=>{
+        const f=grouped(make),r=f.req(change(sets.map(properties=>({id:target,properties})))),d=f.pending.page(ask(f,r),who(),'session-i');
+        assert.deepEqual(d.current[target],views[i]);
+        const page=approvalPage({...d,now:f.now()},'csrf-172');
+        for(const value of Object.values(group))assert.equal(page.includes(value),JSON.stringify(views[i]).includes(value),'the page and '+value);
+      }])));
+      // A pending record stored before that holds the old values of one entry; its page still opens.
+      every(modes.map(([mode,make])=>['a pending record with the old values of one entry, '+mode,()=>{
+        const f=grouped(make),r=f.req(change([{id:target,properties:{profile:{}}},{id:target,properties:{owner:'p'}}])),token=ask(f,r);
+        f.core.db.prepare("UPDATE pending SET json=json_set(json,'$.current',json(?))").run(JSON.stringify({[target]:{owner:'o'}}));
+        const page=approvalPage({...f.pending.page(token,who(),'session-i'),now:f.now()},'csrf-172');
+        assert.match(page,/Approve this change once/);decide(f,token);assert(call(f,r).ok);
+      }]));
+      every([['an owner that is an empty group is copied',()=>{
+        const f=grouped(cov),r=f.req({objectType:'contact',source,target:NEW},{operation:COPY});f.sor.seed(A,NEW,{owner:{y:1}});f.sor.seed(A,source,{owner:{}});
+        decide(f,ask(f,r));assert(call(f,r).ok);assert.deepEqual(f.sor.get(A,NEW).properties,{owner:{}});
+      }],
+      // S28, S60, S61: what is read, checked and bound is every field of the erased group.
+      ['a field of the erased group changes after the approval',()=>{
+        const f=grouped(cov),r=f.req(change([{id:target,properties:{profile:{}}}]));decide(f,ask(f,r));
+        f.sor.seed(A,target,{...kept,profile:{...group,secret:'other-172'}});
+        assert.equal(call(f,r).approval?.error,'approval_required');assert.equal(f.count(),0);
+      }],
+      ['a field of the erased group that the principal may not read',()=>{
+        const f=grouped(cov);f.sor.fieldPermission(A,P,OP,'/profile/secret',false,'read');
+        const {approval}=call(f,f.req(change([{id:target,properties:{profile:{}}}])));
+        assert.equal(approval.error,'approval_required');assert(!('change_hash' in approval)&&!('change' in approval),'the answer is that of a non-reader');
+      }],
+      ['a field of the erased group that the approver may not read or write',()=>{
+        for(const kind of ['read','write']) {
+          const f=grouped(cov),token=ask(f,f.req(change([{id:target,properties:{profile:{}}}])));f.sor.fieldPermission(A,'test-person',OP,'/profile/secret',false,kind);
+          assert.throws(()=>decide(f,token),/expired|permission_denied/,kind);
+        }
+      }],
+      ['a grant for fields of the group',()=>{
+        const f=grouped(()=>setup());makeGrant(f,ask(f,f.req(change([{id:target,properties:{profile:{name:'a',email:'b',secret:'c'}}}]))));
+        assert.equal(call(f,f.req(change([{id:target,properties:{profile:{}}}]))).approval?.grant_status,'outside');
+      }]]);
+      {
+        const f=grouped(()=>setup()),body=change([{id:target,properties:{profile:{}}}]),r=f.req(body,{operation:HTTPOP});
+        decide(f,ask(f,r));const sent=await httpCall(f,{body});
+        assert.equal(sent.status,200,sent.body);assert.deepEqual(f.sor.get(A,target).properties,{...kept,profile:{}},'by the HTTP mapping');
+        const g=grouped(()=>setup());
+        await sdk(g,'server',async c=>{
+          const give=()=>c.callTool({name:'manage_records',arguments:{objectType:'contact',records:[{id:target,properties:{profile:{}}}]}});
+          const token=JSON.parse((await give()).content[0].text).approval_url.split('/').at(-1);decide(g,token);
+          const ran=await give();assert(!ran.isError,JSON.stringify(ran));
+        });
+        assert.deepEqual(g.sor.get(A,target).properties,{...kept,profile:{}},'by the MCP tool');
+      }
+      // S4, S65: a write that states no fields, no records or no object type gives the checks
+      // and the page nothing to ask about or show, so it is refused at step 2.
+      // Off: member-of-write-not-required, unidentified-create-accepted,
+      // create-properties-not-required, query-filter-not-required.
+      const one=[{id:target}],full=[{id:target,properties:{notes:'n'}}];
+      every([
+        ...modes.flatMap(([mode,make])=>[
+          ...[OP,HTTPOP].flatMap(operation=>[
+            ['an update entry without properties',{objectType:'contact',action:'update',records:one}],
+            ['an update entry without properties beside a complete one',{objectType:'contact',action:'update',records:[...full,...one]}],
+            ['a create entry without properties',{objectType:'contact',action:'create',records:[{id:NEW}]}],
+            ['an update without records',{objectType:'contact',id:target,properties:{notes:'n'}}],
+            ['a delete without records',{objectType:'contact',action:'delete',id:target}],
+            ['an update without an object type',{records:full}],
+          ].map(([label,args])=>[label+', '+operation+', '+mode,make,operation,args])),
+          ['a delete without records, '+mode,make,DEL,{objectType:'contact',id:target}],
+          ['a create without an identifier, '+mode,make,CREATE,{objectType:'contact',properties:{notes:'n'}}],
+          ...[[CREATE,{}],[OP,{action:'create'}],[HTTPOP,{action:'create'}],[CREATE,{records:full}]].map(([operation,extra])=>['a create without properties, '+operation+' '+JSON.stringify(extra)+', '+mode,make,operation,{objectType:'contact',id:NEW,...extra}]),
+          ['a create by PATCH without an identifier, '+mode,make,HTTPOP,{objectType:'contact',action:'create',properties:{notes:'n'}}],
+        ]),
+        // S4: a create by the mapping gives its record at the top level or in `records`, never both,
+        // because one of the two would not be written. Off: create-in-two-forms-accepted.
+        ...modes.flatMap(([mode,make])=>[['an identifier',{id:NEW}],['properties',{properties:{notes:'n'}}],['a record',{id:NEW,properties:{notes:'n'}}]].flatMap(([label,top])=>
+          [['no records',[]],['another record',[{id:'rec-EXAMPLE-172-other',properties:{notes:'n'}}]],['the same record',full]].map(([beside,records])=>
+            [`a create by PATCH with ${label} at the top level and ${beside} in records, ${mode}`,make,HTTPOP,{objectType:'contact',action:'create',...top,records}]))),
+        ['a query without set',cov,QUERY,select],
+        ['a query without filter',cov,QUERY,{objectType:'contact',set:{notes:'n'}}],
+        // S69(4): an entry of `records` names its record also where the system of record assigns
+        // identifiers, so no batch mixes assigned and named ones. Off: nonstring-identifier-accepted.
+        ...[[{properties:{notes:'n'}},{id:target,properties:{notes:'n'}}],[{id:target,properties:{notes:'n'}},{properties:{notes:'n'}}]].map((records,i)=>['a batch that creates an assigned and a named record, order '+i,()=>{const f=cov();f.sor.assignIds=true;return f;},OP,{objectType:'contact',action:'create',records}]),
+      ].map(([label,make,operation,args])=>[label,()=>{
+        const f=make(),reads=f.sor.reads(),out=call(f,f.req(args,{operation}));
+        assert.equal(out.approval?.error,'invalid_input');assert(out.approval.message);
+        assert.equal(f.sor.reads(),reads,'no record was read');assert.equal(count(f,'SELECT count(*) n FROM pending'),0,'an approval was asked for');
+      }]));
+      // The other operations use one of the two forms and no other: the create tool its top level, and
+      // manage_records its `records`. The other form is an argument they do not use: it is hashed and
+      // shown, and writes nothing.
+      every(modes.flatMap(([mode,make])=>[[CREATE,{},{record:NEW,action:'create',properties:{notes:'top-172'}}],[OP,{action:'create'},{record:'rec-EXAMPLE-172-other',action:'create',properties:{notes:'n'}}]].map(([operation,extra,written])=>['a create in two forms, '+operation+', '+mode,()=>{
+        const f=make(),r=f.req({objectType:'contact',id:NEW,properties:{notes:'top-172'},records:[{id:'rec-EXAMPLE-172-other',properties:{notes:'n'}}],...extra},{operation});
+        decide(f,ask(f,r));assert(call(f,r).ok);assert.deepEqual(history(f),[written]);
+      }])));
+      // An explicit empty group of fields is allowed.
+      every(modes.flatMap(([mode,make])=>[[CREATE,{}],[HTTPOP,{action:'create'}]].map(([operation,extra])=>['a create with an empty group of fields, '+operation+', '+mode,()=>{
+        const f=make(),r=f.req({objectType:'contact',id:NEW,properties:{},...extra},{operation});
+        decide(f,ask(f,r));assert(call(f,r).ok);assert.deepEqual(f.sor.get(A,NEW).properties,{});
+      }])));
+      // S19: a covered copy changes one record, whatever other argument it carries.
+      // Off: copy-count-unknown.
+      for(const extra of [{},{records:[]}])assert.equal(recordCount({operation:COPY,arguments:{objectType:'contact',source,target,...extra}}),1,'the count of a copy');
+      // The merge itself: a change as a whole that names no field changes nothing, at any caller.
+      // Off: empty-change-empties-record.
+      assert.deepEqual(merge({a:1,b:{c:2}},{}),{a:1,b:{c:2}});assert.deepEqual(merge({a:1,b:{c:2}},{b:{}}),{a:1,b:{}});
+      // The stand-in system of record is safe by itself: a write that names no field changes no
+      // record, and one that states no object type is one of the default type, as its fields are.
+      // Off: empty-write-changes-record, missing-object-type-not-compared.
+      const s=new Sor(':memory:');s.seed(A,target,{owner:'before'});
+      const row=id=>({...s.db.prepare('SELECT type,properties,version FROM records WHERE id=? AND account=?').get(id,A)}),before=row(target);
+      every([[{id:target}],[{id:target,properties:{}}]].map(entries=>['an update of '+JSON.stringify(entries),()=>{
+        s.write(A,entries,'update','contact');assert.deepEqual(row(target),before,'the record changed');
+      }]));
+      s.write(A,[{id:NEW}],'create','contact');assert.deepEqual(row(NEW),{type:'contact',properties:'{}',version:1},'a new record without fields');
+      s.seed(A,'rec-EXAMPLE-172-deal',{name:'before'},'deal');
+      assert.throws(()=>s.write(A,[{id:'rec-EXAMPLE-172-deal',properties:{owner:'x'}}],'update',undefined),/conflict/,'a deal was given a field of a contact');
+      assert.throws(()=>s.write(A,[{properties:{owner:'x'}}],'create','contact'),/without an identifier/);
+      // Off: write-versions-inherit-names.
+      every(['toString','constructor'].map(id=>['a write to a record named '+id+' without a version',()=>{
+        s.seed(A,id,{owner:'before'});s.write(A,[{id,properties:{owner:'after'}}],'update','contact');assert.equal(s.get(A,id).properties.owner,'after');
+      }]));
+      s.close();
+      // S47, S67: a tool is known by its whole name. A request target that only ends like one is
+      // the generic mapping, for the checks, the page and the write alike.
+      // Off: tool-known-by-its-ending.
+      every(modes.flatMap(([mode,make])=>['update_by_query','copy_record_owner','create_record','delete_records'].map(end=>['a request target that ends in '+end+', '+mode,()=>{
+        const f=make(),operation='http:PATCH:/records/:'+end;
+        for(const who of [P,'test-person'])f.sor.permission(A,who,operation);
+        const r=f.req({objectType:'contact',records:full,source:target,target:NEW,filter:{lifecycle_stage:'lead'},set:{owner:'not-written-172'}},{operation});
+        const token=ask(f,r),page=approvalPage({...f.pending.page(token,who(),'session-i'),now:f.now()},'csrf');
+        decide(f,token);const out=call(f,r);
+        assert(out.ok,JSON.stringify(out.approval));assert.deepEqual(history(f),[{record:target,action:'update',properties:{notes:'n'}}]);
+        // S57: the page heads it with its method and its whole target. Off: http-heading-from-its-ending.
+        assert(page.includes(`<dt>Operation</dt><dd>PATCH:/records/:${end} <small>(${operation})</small></dd>`),/<dt>Operation.*?<\/dd>/.exec(page)?.[0]);
+        assert.equal(call(f,f.req({objectType:'contact',filter:{lifecycle_stage:'lead'},set:{notes:'n'}},{operation})).approval?.error,'invalid_input','it writes nothing, and would use an approval');
+      }])));
+      assert.deepEqual([HTTPOP,HTTPOP+'?x=:delete_records',OP,QUERY,CREATE,DEL,COPY].map(operationName),
+        ['PATCH:/records','PATCH:/records?x=:delete_records','Update records','Update records matching a filter','Create record','Delete records','Copy Record Owner'],'the heading of each operation');
     },
     // 173. S65, S60(a): a value copied from record state is validated
     // before approval only for a principal that may read it. Off: copy-validates-unread-source.
@@ -179,6 +459,21 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,ht
       const copy=target=>h.req({objectType:'contact',source:'rec-EXAMPLE-176-src',target},{operation:COPY});
       const present=call(h,copy('rec-EXAMPLE-42')),missing=call(h,copy('rec-EXAMPLE-176-absent'));
       assert.deepEqual(present,scopedDenied(h,copy('rec-EXAMPLE-42')));assert.deepEqual(missing,scopedDenied(h,copy('rec-EXAMPLE-176-absent')),'an unreadable source does not make the principal a reader of a missing target');
+      // The record scope and the page ask about the target of the copy, whatever record another
+      // argument names. Off: checks-follow-another-argument.
+      every([['id',{id:'rec-EXAMPLE-176-mine'}],['records',{records:[{id:'rec-EXAMPLE-176-mine',properties:{owner:'x'}}]}]].flatMap(([label,extra])=>{
+        const build=()=>{const f=cov();for(const id of ['rec-EXAMPLE-176-src','rec-EXAMPLE-176-mine','rec-EXAMPLE-176-into'])f.sor.seed(A,id,{owner:'seed-176'});return {f,r:f.req({objectType:'contact',source:'rec-EXAMPLE-176-src',target:'rec-EXAMPLE-42',...extra},{operation:COPY})};};
+        return [
+          ['a copy with '+label+' to a record outside the scope',()=>{
+            const {f,r}=build();f.sor.recordWriteScope(A,P);f.sor.recordPermission(A,P,'rec-EXAMPLE-176-mine',true,true);f.sor.recordPermission(A,P,'rec-EXAMPLE-42',true,false);
+            assert.deepEqual(call(f,r),scopedDenied(f,r));
+          }],
+          ['a copy with '+label+' whose target was merged into another record',()=>{
+            const {f,r}=build(),token=ask(f,r);f.sor.merge(A,'rec-EXAMPLE-42','rec-EXAMPLE-176-into');
+            assert(f.pending.page(token,who(),'session-i').resolution,'the page offers a decision on a record that now resolves to another one (S78)');
+          }],
+        ];
+      }));
     },
     // 177. S67 ("The audit record carries it."): every audit entry of a
     // covered request carries the request key. Off: audit-omits-request-key.
@@ -258,6 +553,60 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,ht
         assert.equal(open.length,1);assert.equal(open[0].id,newer);
         assert.equal(JSON.parse(open[0].json).current['rec-EXAMPLE-42'].owner,'newer-180','the open record holds the newer state');
       } finally { f.sor.get=get;sor2.close(); }
+      // The same where a grant covers the request: the older read closes neither the record a
+      // person was shown nor the approval they gave for it (S67), so the request reads again.
+      // Off: grant-charge-uses-late-read.
+      every([
+        ['a person is shown the page',false,undefined],['a person approves the change on the page',true,true],['a person denies the change on the page',true,false],
+      ].map(([label,decides,yes])=>['a grant matched on an older read, while '+label,()=>{
+        const g=cov();makeGrant(g,ask(g,update(g,'rec-EXAMPLE-42','seed-180','s180')));
+        // The page of this request exists before the grant can cover it.
+        const id=g.core.db.prepare('SELECT id FROM server_grants').get().id;
+        g.core.db.prepare('UPDATE server_grants SET revoked=1 WHERE id=?').run(id);
+        const q=update(g,'rec-EXAMPLE-42','granted-180','g180'),page=ask(g,q);
+        g.core.db.prepare('UPDATE server_grants SET revoked=NULL WHERE id=?').run(id);
+        const sor3=new Sor(g.db),core3=new Core(sor3,{adminCredential:admin,now:g.now}),pending3=new ServerIssued(core3),read=g.sor.get.bind(g.sor);
+        try {
+          let fired=false,shown;
+          g.sor.get=(account,record)=>{const old=read(account,record);if(!fired&&record==='rec-EXAMPLE-42'){fired=true;sor3.seed(A,record,{lifecycle_stage:'lead',owner:'newer-180'});
+            shown=pending3.page(page,who(),'other-instance').recordId;
+            if(decides)pending3.decideNamed(page,shown,who(),x=>pending3.decide(x,who(),yes,'other-instance'));}return old;};
+          const out=call(g,q);g.sor.get=read;
+          assert(shown,'fixture: the page was not shown while the read was in flight');
+          if(yes===false) {assert.equal(out.approval?.error,'approval_denied');assert.equal(g.count(),0);return;}
+          assert(out.ok,'the change does not run, although the grant covers it: '+JSON.stringify(out.approval));
+          assert.equal(g.count(),1,'one write');assert.equal(g.sor.get(A,'rec-EXAMPLE-42').properties.owner,'granted-180');
+          const used=g.core.records().filter(x=>x.record_phase==='consumption');
+          assert.equal(used.length,1);assert.equal(used[0].action_detail.approver_type,decides?'person':'grant',decides?"the person's approval is the one consumed":'the grant is charged');
+          assert.equal(count(g,'SELECT sum(charged) n FROM server_grants'),decides?0:1);
+          // A decision posted afterwards on the page that was shown records nothing, and writes nothing.
+          if(!decides) {
+            assert.throws(()=>pending3.decideNamed(page,shown,who(),x=>pending3.decide(x,who(),true,'other-instance')),/expired or/);
+            assert.equal(pending3.outcome(shown).kind,'superseded','the page says that the change was handled under another approval');
+          }
+          assert(call(g,q).result?.recorded_outcome,'the request sent again gets the recorded outcome');assert.equal(g.count(),1);
+        } finally {g.sor.get=read;sor3.close();}
+      }]));
+      // Between the match and the charge, with no change of the record: a decision made in time
+      // is the one that counts, and one posted after the charge records nothing (S35, S50, S68(6)).
+      every(modes.flatMap(([mode,make])=>[undefined,true,false].map(yes=>['the page of a change that a grant covers, '+(yes===undefined?'shown':yes?'approved':'denied')+' before the charge, '+mode,()=>{
+        const g=make(),q=update(g,'rec-EXAMPLE-42','charged-180','c180'),page=ask(g,q);
+        makeGrant(g,ask(g,update(g,'rec-EXAMPLE-42','seed-180','s180')));
+        let shown;
+        g.sor.inject('before-consume',()=>{shown=g.pending.page(page,who(),'session-180');if(yes!==undefined)decide(g,page,yes);});
+        const out=call(g,q);
+        assert(shown,'fixture: the page was not shown before the charge');
+        if(yes===false) {assert.equal(out.approval?.error,'approval_denied');assert.equal(g.count(),0);return;}
+        assert(out.ok,JSON.stringify(out.approval));
+        const used=g.core.records().filter(x=>x.record_phase==='consumption');
+        assert.deepEqual(used.map(x=>x.action_detail.approver_type),[yes?'person':'grant']);
+        if(!yes) {
+          const act=id=>g.pending.decide(id,who(),true,'session-180');
+          assert.throws(()=>shown.recordId?g.pending.decideNamed(page,shown.recordId,who(),act):act(page),/expired or/,'a decision after the charge is refused, never accepted and left unused');
+          assert.equal(g.pending.outcome(shown.recordId??page).kind,'superseded');
+        }
+        assert(call(g,q).result?.recorded_outcome);assert.equal(g.count(),1,'one write');
+      }])));
     },
     // 181. S1, S4, S34 (CONFORMANCE test 58): over MCP an undocumented member
     // is never stripped, at any level, so nothing runs under a grant without it.
@@ -280,6 +629,21 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,ht
             if (core[k].approval.change_hash) assert.equal(body.change_hash,core[k].approval.change_hash,`${mode}/${k}: the member was hashed, not removed`);
           }
         },{},env);
+        // The schema of a tool lets such a member through, so what is checked must be what is
+        // written also for a request that arrives over MCP. Off: checks-follow-another-argument.
+        const [name,operation,a]=mode==='covered'
+          ?['update_by_query',QUERY,{objectType:'contact',filter:{lifecycle_stage:'lead'},set:{notes:'x'},records:[{id:'rec-EXAMPLE-42',properties:{owner:'x'}}]}]
+          :['create_record','mcp:tools/call:create_record',{objectType:'contact',id:'rec-EXAMPLE-181-new',set:{owner:'x'},properties:{notes:'x'}}];
+        f.sor.fieldPermission(A,P,operation,'/notes',false,'write');
+        await sdk(f,'server',async c=>{
+          const r=await c.callTool({name,arguments:a});
+          assert.equal(JSON.parse(r.content[0].text).error,'permission_denied',`${mode}: ${name} sets a field the principal may not write`);
+          // S65: a write that states no fields is refused on every transport.
+          for (const [tool,given] of [['manage_records',{objectType:'contact',records:[{id:'rec-EXAMPLE-42'}]}],['update_by_query',{objectType:'contact',filter:{lifecycle_stage:'lead'}}],['update_by_query',{objectType:'contact',set:{notes:'x'}}],['create_record',{objectType:'contact',id:'rec-EXAMPLE-181-bare'}]])
+            assert.equal(JSON.parse((await c.callTool({name:tool,arguments:given})).content[0].text).error,'invalid_input',`${mode}: ${tool} without fields`);
+        },{},env);
+        for (const body of [{objectType:'contact',records:[{id:'rec-EXAMPLE-42'}]},{objectType:'contact',filter:{lifecycle_stage:'lead'}},{records:[{id:'rec-EXAMPLE-42',properties:{owner:'x'}}]},{objectType:'contact',action:'create',id:'rec-EXAMPLE-181-bare'}])
+          assert.equal(JSON.parse((await httpCall(f,{body})).body).approval.error,'invalid_input',mode+': PATCH with '+JSON.stringify(body));
         assert.equal(f.count(),0,mode+': nothing ran under the grant');
         assert.equal(f.sor.get(A,'rec-EXAMPLE-42').properties.owner,'user-EXAMPLE-3',mode);
       }
@@ -487,6 +851,128 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,ht
       }
       const ok=fixture(),io=new Issuer(ok.core);
       assert.equal(typeof io.decide(io.display(ok.core.prepare(ok.req()).change),who(),true),'string','a person who holds every permission is approved');
+      // The issuer compares the fields that are written with the terms of the grant.
+      // Off: issuer-grant-fields-from-another-argument.
+      const k=fixture(),ik=new Issuer(k.core),args=k.req().args;
+      ik.createGrant(ik.displayGrant({...terms,id:'grant-EXAMPLE-189-set',fields:['notes'],expires:k.now()+600}),who(),true);
+      assert.throws(()=>ik.underGrant('grant-EXAMPLE-189-set',k.core.prepare(k.req({...args,set:{notes:'x'}})).change),/grant terms/,'a field outside the terms is written');
+      // S33: the maker may write each field of the terms by each operation of them.
+      // Off: maker-checked-for-other-arguments.
+      every([OP,QUERY,CREATE,HTTPOP].map(operation=>['a grant of a field that its maker may not write by '+operation,()=>{
+        const g=fixture(),i=new Issuer(g.core);g.sor.fieldPermission(A,'test-person',operation,'/notes',false,'write');
+        const display=i.displayGrant({...terms,operations:[operation],fields:['notes'],expires:g.now()+600});
+        assert.throws(()=>i.createGrant(display,who(),true),/permission_denied/);
+        g.sor.fieldPermission(A,'test-person',operation,'/notes',true,'write');i.createGrant(display,who(),true);
+      }]));
+      // S19: a create is one record, for the issuer as for the server, however it is sent.
+      // Off: create-count-unknown.
+      every([[CREATE,{}],[HTTPOP,{action:'create'}]].map(([operation,extra])=>['a create under a grant, '+operation,()=>{
+        const g=fixture(),i=new Issuer(g.core);
+        g.core.admin(admin,'issuer',{account:A,issuer:ISSUER,keys:[jwk],operations:[operation],types:['grant'],cachedAt:g.now()});
+        const r=g.req({...made,...extra},{operation}),asked=g.core.prepare(r).change;
+        i.createGrant(i.displayGrant({...terms,operations:[operation],fields:['notes'],expires:g.now()+600},asked),who(),true);
+        const out=call(g,{...r,receipt:i.underGrant(terms.id,asked)});
+        assert(out.ok,JSON.stringify(out.approval));
+        assert.equal(count(g,'SELECT charged n FROM grants'),1);assert.equal(count(g,'SELECT charged n FROM issuer_grants'),1);
+      }]));
+      // I3, S47: a grant covers the kind of write and the object type of the change it was made
+      // from, and no other. Each grant names every operation, so nothing but the kind of write or
+      // the object type tells the requests apart. A grant that records no kind covers updates only,
+      // of any object type, since it names none.
+      // Off: issuer-grant-ignores-kind-of-write, issuer-grant-ignores-object-type,
+      // issuer-grant-without-kind-covers-any, issuer-grant-kind-from-terms.
+      const R='rec-EXAMPLE-42',stage={lifecycle_stage:'customer'},c={objectType:'contact'},mixed={...stage,owner:'outside-189'};
+      const upd={...c,action:'update',records:[{id:R,properties:stage}]},del={...c,action:'delete',records:[{id:R}]},top={...c,action:'create',id:NEW,properties:stage},listed={...c,action:'create',records:[{id:NEW,properties:stage}]};
+      const requests={
+        update:[[OP,upd],[HTTPOP,upd]],
+        delete:[[OP,del],[HTTPOP,del],[DEL,{...c,records:[{id:R}]}],...[OP,HTTPOP,DEL].flatMap(o=>[stage,mixed].map(properties=>[o,{...c,action:'delete',records:[{id:R,properties}]}]))],
+        create:[[HTTPOP,top],[OP,listed],[HTTPOP,listed],[CREATE,{...c,id:NEW,properties:stage}]],
+      };
+      const wrote={update:{record:R,action:'update',properties:stage},delete:{record:R,action:'delete',properties:{}},create:{record:NEW,action:'create',properties:stage}};
+      const never=[
+        ...[OP,HTTPOP].flatMap(o=>[[o,{...upd,records:[{id:R,properties:{owner:'outside-189'}}]}],[o,{...upd,records:[{id:R,properties:mixed}]}],[o,{...upd,objectType:'company'}]]),
+        [CREATE,{...c,id:NEW,properties:mixed}],[HTTPOP,{...top,properties:mixed}],[DEL,{objectType:'company',records:[{id:R}]}],[QUERY,{...select,set:stage}],
+      ];
+      const grants=[
+        ...Object.entries(requests).flatMap(([kind,list])=>list.map(([o,a])=>[`a grant made from ${o} ${JSON.stringify(a)}`,kind,{},[o,a]])),
+        ['a grant made from a query','update',{},[QUERY,{...select,set:stage}]],
+        ['a grant that records no kind of write','update',{}],
+        ['a grant whose terms name a kind of write and that is made from no change','update',{selectors:{objectType:'contact',action:'delete'}}],
+        ['a grant whose terms name another kind of write than the change it is made from','update',{selectors:{objectType:'contact',action:'delete'}},[OP,upd]],
+      ];
+      every(grants.flatMap(([name,kind,typed,from])=>[...Object.entries(requests).flatMap(([k,list])=>list.map(x=>[...x,k===kind?wrote[k]:undefined])),...never.filter(([o,a])=>from||o===DEL||a.objectType!=='company').map(x=>[...x,undefined])].map(([operation,args,written])=>[`${name}, used for ${operation} ${JSON.stringify(args)}`,()=>{
+        const g=fixture(),i=new Issuer(g.core),operations=[OP,HTTPOP,DEL,CREATE,QUERY],made=(o,a)=>changeObject({audience:change.audience,account:A,principal:P,operation:o,args:a});
+        g.core.admin(admin,'issuer',{account:A,issuer:ISSUER,keys:[jwk],operations,types:['grant'],cachedAt:g.now()});
+        const shown=i.displayGrant({...terms,...typed,operations,fields:['lifecycle_stage'],expires:g.now()+600},from&&made(...from));
+        i.createGrant(shown,who(),true);
+        if(!written) {
+          assert.throws(()=>i.underGrant(terms.id,made(operation,args)),/^Error: grant terms$/);
+          assert.equal(count(g,'SELECT charged n FROM issuer_grants'),0);
+          assert.equal(g.core.db.prepare('SELECT json FROM decisions').all().filter(x=>JSON.parse(x.json).decision==='denied').length,1,'the refusal is recorded');
+        }else {
+          const r=g.req(args,{operation}),out=call(g,{...r,receipt:i.underGrant(terms.id,g.core.prepare(r).change)});
+          assert(out.ok,JSON.stringify(out.approval));assert.deepEqual(history(g),[written]);
+        }
+        assert.deepEqual(shown.terms.selectors,from?{objectType:'contact',action:kind}:undefined,'the terms the person is shown');
+      }])));
+      // I3, S47: the change a grant is made from is one its terms describe, and the kind of write in
+      // the terms is the one displayGrant() took from it, in the terms it displayed. A copy, an edit
+      // or a display that it did not make is refused, and no grant or decision is recorded.
+      // Off: issuer-grant-from-another-change, issuer-grant-trusts-stated-selectors.
+      const from=(o,a)=>changeObject({audience:change.audience,account:A,principal:P,operation:o,args:a}),kindTerms={...terms,operations:[OP],fields:['lifecycle_stage']};
+      const stated={selectors:{objectType:'contact',action:'delete'}},edited=(display,edit)=>{edit(display.terms);return display;};
+      every([
+        ...['account','principal','audience'].flatMap(k=>[
+          ['terms with another '+k+' than the change',i=>i.displayGrant({...kindTerms,[k]:k==='account'?'acct-EXAMPLE-0002':'other-189'},from(OP,del))],
+          ['a change with another '+k+' than the terms',i=>i.displayGrant(kindTerms,{...from(OP,del),[k]:k==='account'?'acct-EXAMPLE-0002':'other-189'})]]),
+        ['a change by an operation that the terms do not name',i=>i.displayGrant(kindTerms,from(HTTPOP,del))],
+        ['a display made by hand',i=>({terms:{...kindTerms,...stated},displayed_at:1})],
+        ['a copy of a display',i=>({...i.displayGrant(kindTerms,from(OP,del))})],
+        ['a clone of a display',i=>structuredClone(i.displayGrant(kindTerms,from(OP,del)))],
+        ['a kind added to a display that has none',i=>edited(i.displayGrant(kindTerms),t=>Object.assign(t,stated))],
+        ['a kind changed after the display',i=>edited(i.displayGrant(kindTerms,from(OP,upd)),t=>{t.selectors.action='delete';})],
+        ['a kind taken out after the display',i=>edited(i.displayGrant(kindTerms,from(OP,del)),t=>{delete t.selectors;})],
+        ['an account changed after the display',i=>edited(i.displayGrant(kindTerms,from(OP,del)),t=>{t.account='acct-EXAMPLE-0002';})],
+      ].map(([label,show])=>[label,()=>{
+        const g=fixture(),i=new Issuer(g.core);
+        assert.throws(()=>i.createGrant(show(i),who(),true),/^Error: grant terms$/);
+        assert.equal(count(g,'SELECT count(*) n FROM issuer_grants')+count(g,'SELECT count(*) n FROM decisions'),0,'something was recorded');
+        assert.throws(()=>i.underGrant(terms.id,from(OP,del)),/unknown grant/);
+      }]));
+      // Terms that are no object, and a change without arguments, are refused as terms are.
+      // Off: issuer-grant-malformed-terms-accepted, issuer-grant-change-without-arguments.
+      const {arguments:left,...bareChange}=from(OP,upd);
+      every([
+        ...[null,undefined,'terms',[]].map(t=>['terms that are '+JSON.stringify(t),i=>i.displayGrant(t)]),
+        ...[bareChange,{...bareChange,arguments:null},{...bareChange,arguments:[]},null,'change'].map(x=>['a grant made from '+JSON.stringify(x),i=>i.displayGrant(kindTerms,x)]),
+      ].map(([label,show])=>[label,()=>{const g=fixture();assert.throws(()=>show(new Issuer(g.core)),/^Error: grant terms$/);}]));
+      every([bareChange,{...bareChange,arguments:null},{...bareChange,arguments:[]}].map(x=>['a receipt under a grant for '+JSON.stringify(x),()=>{
+        const g=fixture(),i=new Issuer(g.core);i.createGrant(i.displayGrant(kindTerms,from(OP,upd)),who(),true);
+        assert.throws(()=>i.underGrant(terms.id,x),/^Error: grant terms$/);
+        assert.equal(count(g,'SELECT charged n FROM issuer_grants'),0);
+        assert.equal(g.core.db.prepare('SELECT json FROM decisions').all().filter(r=>JSON.parse(r.json).decision==='denied').length,1,'the refusal is recorded');
+      }]));
+      // S81: the issuer that runs on this server's settings makes no decision, no grant and no
+      // receipt, and charges nothing, while none of them can be read. Off: issuer-runs-on-defaults.
+      const u=fixture(),iu=new Issuer(u.core),uc=u.core.prepare(u.req()).change,ut={...terms,expires:u.now()+600};
+      iu.createGrant(iu.displayGrant(ut),who(),true);iu.registerPolicy(admin,'policy-189','1',()=>false);
+      const seen=iu.display(uc),kept=(all=true)=>JSON.stringify(['decisions','issuer_grants','policies',...(all?['audit']:[])].map(t=>u.core.db.prepare('SELECT * FROM '+t).all())),was=kept();
+      u.core.db.prepare("UPDATE settings SET json='{not json' WHERE id=1").run();
+      every([['an approval',()=>iu.decide(seen,who(),true)],['a denial',()=>iu.decide(seen,who(),false)],['a receipt under a grant',()=>iu.underGrant(terms.id,uc)],
+        ['a policy decision',()=>iu.underPolicy('policy-189',uc)],['a grant',()=>iu.createGrant(iu.displayGrant({...ut,id:'grant-EXAMPLE-189-unread'}),who(),true)]]
+        .map(([label,run])=>[label+' while no setting can be read',()=>{assert.throws(run,/approval_unavailable/);assert.equal(kept(),was,'something was recorded or charged');}]));
+      // The registration of a policy is an administrator's action: refused, and that is recorded.
+      // Off: policy-registered-on-unread-settings.
+      const stored=kept(false),records=u.core.records().length;
+      for(const [id,version] of [['policy-189','1'],['policy-189','2'],['policy-189-new','1']])assert.throws(()=>iu.registerPolicy(admin,id,version,()=>true),/no setting can be read/i);
+      assert.equal(kept(false),stored,'a policy was stored');
+      assert.deepEqual(u.core.records().slice(records).map(x=>[x.principal,x.action_type,x.outcome,x.action_detail.attempted.policy]),['policy-189','policy-189','policy-189-new'].map(id=>['administrator','admin:policy','refused',id]));
+      // S4, S46: a receipt under a grant for a change that states no fields writes nothing.
+      const e=fixture(),ie=new Issuer(e.core),none=e.req({objectType:'contact',action:'update',records:[{id:'rec-EXAMPLE-42'}]});
+      ie.createGrant(ie.displayGrant({...terms,fields:['notes'],expires:e.now()+600}),who(),true);
+      const bare=ie.underGrant(terms.id,changeObject({audience:change.audience,account:A,principal:P,operation:OP,args:none.args}));
+      assert.equal(call(e,{...none,receipt:bare}).approval?.error,'invalid_input');
+      assert.equal(count(e,'SELECT count(*) n FROM used')+count(e,'SELECT count(*) n FROM grants'),0,'nothing is consumed or charged');
     },
   ];
   const names=['Record write scope for approvers and grant makers','Field write denial of the principal at step 1','Copy validation needs a reader','Unknown-link page for a person not permitted','Invalid input before any hash','One reader decision','Request key in every audit record','Sibling notice and page of a copy','Query page marks unbound values','Late read does not replace a newer record','MCP never strips a member','Grant status does not reveal definitions','S66 before any record read','Recorded outcome before the record scope','Grant matching before the pending cap','Unknown outcome recorded at consumption','Page access from permissions only','Records close with their decision and context','Organization approvers are authorized'];

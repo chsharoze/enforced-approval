@@ -54,6 +54,15 @@ try {
   const replay = await call({ 'org.enforcedapproval/receipt': receipt });
   let outcome; try { outcome = JSON.parse(replay.content.find(c => c.type === 'text').text)?.recorded_outcome; } catch {}
   check('an identical repeat gets the recorded outcome and does not write again', replay.isError !== true && outcome?.outcome === 'success' && outcome?.sent_now === false && sor.count() === 1, JSON.stringify(replay).slice(0, 300));
+  // Draft 0.4, S4, in the signed-receipts mode over stdio: a call to the same tool that lacks
+  // the fields of its create is invalid_input, with no change hash to approve (S63), and never
+  // reaches the tool's own callback, which would have stored the record. An explicit empty
+  // group of fields is allowed, and is then refused only for want of an approval.
+  const NEXT = 'rec-EXAMPLE-98';
+  const lacking = await client.callTool({ name: 'run_cleanup', arguments: { objectType: 'contact', action: 'create', id: NEXT } });
+  check('a call to that tool that lacks the fields of its create is invalid_input and never reaches the tool (S4)', lacking.isError === true && ref(lacking)?.error === 'invalid_input' && !Object.hasOwn(ref(lacking) ?? {}, 'change_hash') && sor.count() === 1 && !sor.get(A, NEXT), JSON.stringify(lacking).slice(0, 300));
+  const empty = await client.callTool({ name: 'run_cleanup', arguments: { objectType: 'contact', action: 'create', id: NEXT, properties: {} } });
+  check('with an explicit empty group of fields it is refused only for want of an approval (S4)', empty.isError === true && ref(empty)?.error === 'approval_required' && typeof ref(empty)?.change_hash === 'string' && sor.count() === 1 && !sor.get(A, NEXT), JSON.stringify(empty).slice(0, 300));
 } finally {
   await client.close().catch(() => {}); sor.close();
   for (const s of ['', '-wal', '-shm']) rmSync(db + s, { force: true });

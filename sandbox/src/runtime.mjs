@@ -57,8 +57,9 @@ export function runtime() {
   // check runs whatever the mode.
   const preconditions=process.env.VA_PRECONDITIONS==='1'||(mutated('default-preconditions-on')&&process.env.VA_MODE==='server');
   const sor=new Sor(file), core=new Core(sor,{adminCredential,now:process.env.VA_NOW ? ()=>Number(process.env.VA_NOW) : undefined,settings:{preconditions,...envSettings}});
-  const stored=core.settings().preconditions;
-  if (!mutated('stored-preconditions-adopted') && stored!==preconditions) {
+  // Where no setting can be read there is nothing to compare: the server starts and refuses (S81).
+  const stored=core.settings('start')?.preconditions;
+  if (!mutated('stored-preconditions-adopted') && stored!==undefined && stored!==preconditions) {
     // The first remedy is a new database file. The variable is offered only to someone
     // who intends the experimental covered mode, which is named as such.
     const remedy=mutated('restart-advice-names-variable-first')
@@ -84,9 +85,11 @@ export function runtime() {
   if (!sor.get(account,'rec-EXAMPLE-42')) sor.seed(account,'rec-EXAMPLE-42',{lifecycle_stage:'lead',owner:'user-EXAMPLE-3'});
   // The environment decides which issuer keys this start accepts: the operator's key,
   // and the built-in test key only with VA_TEST_ISSUER=1. Writing the row on every start
-  // means a test key left by an earlier start cannot outlive the flag.
+  // means a test key left by an earlier start cannot outlive the flag. Server mode never
+  // consults a registered issuer, so a start in it leaves the registration, a setting whose
+  // every change is recorded (S23, S86), as it is.
   const issuerKeys=[...(operatorKey?[operatorKey]:[]),...(acceptTestIssuer?[jwk]:[])];
-  if (issuerKeys.length) core.admin(adminCredential,'issuer',{account,issuer:ISSUER,keys:issuerKeys,operations,types:['person','grant','policy']});
+  if (issuerKeys.length && process.env.VA_MODE!=='server') core.admin(adminCredential,'issuer',{account,issuer:ISSUER,keys:issuerKeys,operations,types:['person','grant','policy']});
   if (process.env.VA_TEST_FAULT==='crash-after-consume') sor.inject('after-consume',()=>process.exit(77));
   const pending=process.env.VA_MODE==='server' ? new ServerIssued(core,process.env.VA_BASE_URL ?? 'http://127.0.0.1:8787') : undefined;
   return {sor,core,pending,account,principal};

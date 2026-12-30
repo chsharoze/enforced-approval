@@ -10,6 +10,9 @@ import { cases as casesK } from './cases-k.mjs';
 import { cases as casesL } from './cases-l.mjs';
 import { cases as casesM } from './cases-m.mjs';
 import { cases as casesN } from './cases-n.mjs';
+import { cases as casesO } from './cases-o.mjs';
+import { cases as casesP } from './cases-p.mjs';
+import { cases as casesQ } from './cases-q.mjs';
 import { cases as casesB } from './cases-b.mjs';
 import { cases as casesA } from './cases-a.mjs';
 import { ledgerCheck, ledgerEnabled } from './ledger-check.mjs';
@@ -19,6 +22,7 @@ import { once } from 'node:events';
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import { createHandler } from '../src/http.mjs';
@@ -122,7 +126,7 @@ function test03() {for (const confirmation of ['CONFIRMED','WAIVED']) {const f=f
 async function test04() {
   const f=fixture();assert(call(f,{...f.req(),receipt:vectors.receipts.person.jws}).ok);assert.equal(f.count(),1);
   assert.deepEqual(f.sor.get(A,'rec-EXAMPLE-42').properties,args().records[0].properties);
-  const [consumption,outcome]=f.core.records();assert.equal(consumption.record_phase,'consumption');assert.equal(outcome.action_detail.authorization_record_id,consumption.record_id);assert.equal(outcome.action_detail.approver_type,'person');assert(f.core.chainCheck().ok);
+  const [consumption,outcome]=f.core.records().filter(r=>r.record_phase!=='deployment');assert.equal(consumption.record_phase,'consumption');assert.equal(outcome.action_detail.authorization_record_id,consumption.record_id);assert.equal(outcome.action_detail.approver_type,'person');assert(f.core.chainCheck().ok);
   const g=fixture(),req=g.req();const receipt=token(g,req);const r=call(g,g.req({...args(),approval_receipt:receipt}));assert(r.ok);assert.equal(g.count(),1);assert.equal(g.core.prepare(g.req({...args(),approval_receipt:receipt})).change_hash,V[0].change_hash);
   const argWire=fixture();await sdk(argWire,'organization',async c=>{const receipt=token(argWire);const result=await c.callTool({name:'manage_records',arguments:{...args(),approval_receipt:receipt}});assert(!result.isError);assert.equal(argWire.count(),1);});
   const h=fixture();await sdk(h,'organization',async(c,_,logs)=>{const receipt=token(h);assert(!(await c.callTool({name:'manage_records',arguments:args(),_meta:{'org.enforcedapproval/receipt':receipt}})).isError);assert.equal(h.count(),1);assert(!logs().includes(receipt));});
@@ -209,11 +213,11 @@ function test21() {
   const f=fixture();for (const a of [[],{x:'\ud800'},{x:9007199254740993}]) {const r=call(f,f.req(a));err(f,r,'invalid_input');assert(!('change_hash' in r.approval));}
   for (const rawArguments of ['{"x":1,"x":2}','{"x":9007199254740993}','{"x":9007199254740993.0}','{"x":9.007199254740993e15}']) {const r=call(f,f.req({}, {rawArguments}));err(f,r,'invalid_input');assert(!('change_hash' in r.approval));}
   for (const rawArguments of ['{"x":9007199254740993.0}','{"x":9.007199254740993e15}']) {const r=call(f,f.req({}, {rawArguments}));assert(r.approval.message.includes('safe range'),r.approval.message);}
-  assert.equal(call(f,f.req({x:0.1})).approval.error,'approval_required');assert.throws(()=>parseJSON('{"x":{"a":1,"a":2}}'));assert.equal(parseJSON('{"x":0.1}').x,0.1);
+  assert.equal(call(f,f.req({...args(),x:0.1})).approval.error,'approval_required');assert.throws(()=>parseJSON('{"x":{"a":1,"a":2}}'));assert.equal(parseJSON('{"x":0.1}').x,0.1);
 }
 function test22() {for (const type of ['policy','grant']) {const f=fixture();f.core.admin(admin,'settings',{approverTypes:['person']});err(f,call(f,{...f.req(),receipt:vectors.receipts[type].jws}),'approver_not_authorized');}}
 function test23() {for (const [operations,types] of [[[OTHER],['person']],[[OP],['policy']]]) {const f=fixture();f.core.admin(admin,'issuer',{account:A,issuer:ISSUER,keys:[jwk],operations,types});err(f,call(f,{...f.req(),receipt:vectors.receipts.person.jws}),'approver_not_authorized');}}
-function test24() {for (const type of ['policy','grant']) {const f=fixture();assert(call(f,{...f.req(),receipt:vectors.receipts[type].jws}).ok);assert.equal(f.count(),1);const r=f.core.records()[0];assert.equal(r.action_detail.approver_type,type);assert(type==='policy'?r.action_detail.policy.id:r.action_detail.grant_id);assert(f.core.chainCheck().ok);}}
+function test24() {for (const type of ['policy','grant']) {const f=fixture();assert(call(f,{...f.req(),receipt:vectors.receipts[type].jws}).ok);assert.equal(f.count(),1);const r=f.core.records().find(x=>x.record_phase==='consumption');assert.equal(r.action_detail.approver_type,type);assert(type==='policy'?r.action_detail.policy.id:r.action_detail.grant_id);assert(f.core.chainCheck().ok);}}
 async function test25() {
   const f=fixture();f.core.db.prepare('INSERT INTO grants VALUES(?,?,?,?,?,?)').run(A,ISSUER,'g1',50,f.now()+1000,49);
   const two=f.req({...args(),records:[args().records[0],args().records[0]]}),req=grant(f,two);err(f,call(f,req),'grant_exceeded');assert.equal(f.core.db.prepare('SELECT charged FROM grants').get().charged,49);assert.equal(f.core.db.prepare('SELECT count(*) n FROM used').get().n,0);
@@ -245,17 +249,82 @@ async function test29() {
   const replay=call(f,req);assert(replay.ok,JSON.stringify(replay));assert.equal(replay.result.recorded_outcome.outcome,'unknown');assert.equal(replay.result.recorded_outcome.sent_now,false);assert.equal(f.count(),1);
   const g=fixture(),receipt=token(g);
   await sdk(g,'organization',async c=>{await assert.rejects(c.callTool({name:'manage_records',arguments:args(),_meta:{'org.enforcedapproval/receipt':receipt}}));},{elicitation:{url:{}}},{VA_TEST_FAULT:'crash-after-consume'});
-  assert.equal(g.count(),0);assert.deepEqual(g.core.records().map(r=>r.record_phase),['consumption']);
+  assert.equal(g.count(),0);assert.deepEqual(g.core.records().map(r=>r.record_phase).filter(phase=>phase!=='deployment'),['consumption']);
   await sdk(g,'organization',async c=>{const r=await c.callTool({name:'manage_records',arguments:args(),_meta:{'org.enforcedapproval/receipt':receipt}});const body=JSON.parse(r.content[0].text);assert(!r.isError);assert.equal(body.recorded_outcome.outcome,'unknown');assert.equal(g.count(),0);});assert.equal(g.count(),0);
 }
 function test30() {for (const unavailable of ['store','registry','keys']) {const f=fixture();if(unavailable==='keys')f.time(f.now()+3601);f.core.unavailable[unavailable]=true;err(f,call(f,approved(f)),'approval_unavailable');}}
 function test31() {const f=fixture(),req=approved(f);f.sor.permission(A,P,OP,true,false);err(f,call(f,req),'permission_denied');assert.equal(f.core.db.prepare('SELECT count(*) n FROM used').get().n,0);}
 function test32() {for (const extra of [{skipApproval:true},{dryRun:false},{approval_required:false},{'org.enforcedapproval/refusal':{error:'approval_required'}}]) {const f=fixture();err(f,call(f,f.req({...args(),...extra},{meta:extra})),'approval_required');assert.equal(call(f,f.req(args(),{meta:extra})).approval.change_hash,V[0].change_hash);}}
-function test33() {
+async function test33() {
   const f=fixture();for (const req of [f.req(),{...f.req(),receipt:'not-a-receipt~malformed~value'},f.req([],{}),{...f.req(),receipt:vectors.receipts.expired.jws}]) call(f,req);
-  assert.equal(f.core.records().length,4);assert(f.core.chainCheck().ok);
-  const row=f.core.db.prepare('SELECT * FROM audit WHERE seq=2').get();const r=JSON.parse(row.json);r.outcome='tampered';f.core.db.prepare('UPDATE audit SET json=? WHERE seq=2').run(JSON.stringify(r));assert.deepEqual(f.core.chainCheck(),{ok:false,seq:2});
-  f.core.db.prepare('UPDATE audit SET json=? WHERE seq=2').run(row.json);f.core.db.prepare('DELETE FROM audit WHERE seq=2').run();assert.equal(f.core.chainCheck().ok,false);
+  assert.deepEqual(f.core.records().filter(r=>r.record_phase==='refusal').map(r=>r.action_detail.error),['approval_required','approval_invalid','invalid_input','approval_expired'],'each refusal has its audit record');assert(f.core.chainCheck().ok);
+  // S24: the server's chain check, on a chain with refusals, a decision, a consumption and
+  // an outcome. `chainCheck({head})` takes an earlier head; a passing check reports the
+  // chain's `head` and the number of its `records`.
+  const {setup,ask}=additions.helpers,c=setup(),changed=owner=>c.req({...args(),records:[{id:'rec-EXAMPLE-42',properties:{owner}}]});
+  const approveAndRun=owner=>{const r=changed(owner),id=ask(c,r);c.pending.page(id,person());c.pending.decide(id,person(),true);assert(call(c,r).ok,'fixture: the approved request did not run');};
+  const length=()=>c.core.db.prepare('SELECT count(*) n FROM audit').get().n;
+  // Every alteration is made on a copy, so the server's own chain stays intact.
+  let copies=0;
+  const onCopy=run=>{
+    const file=path.join(c.dir,`chain-${++copies}.sqlite`);c.core.db.exec(`VACUUM INTO '${file.replaceAll("'","''")}'`);
+    const db=new DatabaseSync(file);
+    try {run(db,options=>Core.prototype.chainCheck.call({db},options));} finally {db.close();}
+  };
+  // The writer of the chain changes one record and computes its hash and every later one again.
+  const rewrite=(db,seq)=>{
+    let prev=db.prepare('SELECT hash FROM audit WHERE seq<? ORDER BY seq DESC LIMIT 1').get(seq)?.hash??null;
+    for (const row of db.prepare('SELECT seq,json FROM audit WHERE seq>=? ORDER BY seq').all(seq)) {
+      const record={...JSON.parse(row.json),prev_hash:prev};if(row.seq===seq)record.outcome='rewritten';
+      prev=hash(record);db.prepare('UPDATE audit SET json=?,hash=? WHERE seq=?').run(jcs(record),prev,row.seq);
+    }
+  };
+  ask(c,changed('chain-33-first'));approveAndRun('chain-33-run');
+  const noted=c.core.chainCheck(),notedLength=length(),middle=Math.ceil(notedLength/2);
+  const seqAt=n=>c.core.db.prepare('SELECT seq FROM audit ORDER BY seq LIMIT 1 OFFSET ?').get(n-1).seq;
+  const failures=[],check=(label,run)=>{try{run();}catch(e){failures.push(label+': '+e.message);}};
+  check('one record changed that is not the newest',()=>onCopy((db,chain)=>{
+    assert(middle<notedLength,'fixture: the changed record is the newest');
+    const row=db.prepare('SELECT * FROM audit WHERE seq=?').get(seqAt(middle)),record=JSON.parse(row.json);record.outcome='tampered';
+    db.prepare('UPDATE audit SET json=? WHERE seq=?').run(JSON.stringify(record),row.seq);
+    const result=chain();assert.equal(result.ok,false,'the check reports a broken link');assert.equal(result.seq,row.seq,'the check names the first broken link');
+  }));
+  check('the oldest record removed',()=>onCopy((db,chain)=>{
+    db.prepare('DELETE FROM audit WHERE seq=?').run(seqAt(1));
+    const result=chain();assert.equal(result.ok,false,'a first record that names an earlier one is a broken link');assert.equal(result.seq,seqAt(2),'the check names the first broken link');
+  }));
+  check('a record between two others removed',()=>onCopy((db,chain)=>{
+    db.prepare('DELETE FROM audit WHERE seq=?').run(seqAt(middle));
+    const result=chain();assert.equal(result.ok,false,'the check reports a broken link');assert.equal(result.seq,seqAt(middle+1),'the check names the first broken link');
+  }));
+  check('an intact chain',()=>{
+    assert.equal(noted.ok,true,'the check finds no broken link');
+    assert.equal(noted.head,c.core.db.prepare('SELECT hash FROM audit ORDER BY seq DESC LIMIT 1').get().hash,'the check reports the chain head, the hash of the newest record');
+    assert.equal(noted.records,notedLength,'the check reports the number of records');
+  });
+  // Add records, then pass every period the server documents (one year is the longest a
+  // setting allows), let it discard what it may, restart it, and add records again.
+  ask(c,changed('chain-33-later'));approveAndRun('chain-33-later-run');
+  c.time(c.now()+2*31536000);c.pending.cleanup();
+  c.core=new Core(c.sor,c.options);c.pending=new ServerIssued(c.core);
+  ask(c,changed('chain-33-after'));
+  const added=length()-notedLength;
+  check('a noted head in a chain that grew',()=>{
+    assert(added>0,'no record is removed from the chain when its period has passed');
+    const later=c.core.chainCheck({head:noted.head});
+    assert.equal(later.ok,true,'the check given the noted head passes on a chain that contains it');
+    assert.equal(later.records-noted.records,added,'the number of records grew by the records added');
+  });
+  for (const [label,alter] of [
+    ['the newest records removed, the noted head with them',db=>db.prepare('DELETE FROM audit WHERE seq>=?').run(seqAt(notedLength))],
+    ['every record removed',db=>db.exec('DELETE FROM audit')],
+    ['a record before the noted head rewritten and every later hash computed again',db=>rewrite(db,seqAt(middle))],
+  ]) check(label,()=>onCopy((db,chain)=>{
+    alter(db);
+    assert.equal(chain().ok,true,'the check without a noted head finds no broken link');
+    assert.equal(chain({head:noted.head}).ok,false,'the check given the noted head fails where the chain does not contain it');
+  }));
+  assert.deepEqual(failures,[],'cases that failed');
 }
 async function test34() {
   const f=fixture(),p=new ServerIssued(f.core);const r=call(f);err(f,r,'approval_required');assert(r.approval.approval_url);
@@ -281,8 +350,14 @@ function test37() {
   assert.equal(decision.usable_until,claims.exp);
   assert.equal(claims.exp,Math.min(record.expires,g.now()+g.core.settings().maxLifetime));
   assert(claims.exp<record.expires,'fixture must distinguish approval expiry from pending expiry');
+  // S27: a lapsed approval is no approval. The next request opens a new pending record with
+  // its own link, and the request after that finds the same one.
+  let renewed;
   for(const now of [claims.exp,claims.exp+1]) {
-    g.time(now);err(g,call(g,req),'approval_expired');
+    g.time(now);const late=call(g,req);err(g,late,'approval_required');
+    const link=late.approval.approval_url.split('/').at(-1);
+    assert.notEqual(link,approvalId,'the request after the approval lapsed gets a new link');
+    renewed??=link;assert.equal(link,renewed,'the next identical request gets the same new link');
     assert.equal(g.core.db.prepare('SELECT count(*) n FROM used').get().n,0);
   }
 }
@@ -296,6 +371,25 @@ function test39() {
   const f=fixture();assert(f.core.settings().keyCacheSeconds<=86400);assert(f.core.settings().removalSeconds<=3600);
   assert.throws(()=>f.core.admin(admin,'issuer',{account:A,issuer:'https://other.example',keys:[jwk],operations:[OP],types:['person']}),/key already/);
   for(let i=0;i<100;i++) err(f,call(f,{...f.req(),receipt:sign(claims(f),{alg:'EdDSA',kid:'unknown-'+i,typ:'approval-receipt+jwt'})}),'approval_invalid');assert.equal(f.core.db.prepare('SELECT refreshes FROM issuers').get().refreshes,1);
+  // S26: a refresh that brings a key with a private or symmetric member counts as one that could not be
+  // obtained, as one that brings no list does: nothing of it is stored. Off: private-fetched-key-stored.
+  const secret='fetched-secret-39',{d,...rest}=privateKey.export({format:'jwk'}),stored=[];
+  for(const member of ['d','p','q','dp','dq','qi','oth','k'])for(const expired of [false,true])for(const value of member==='d'?[secret,d,null]:[secret])for(const [place,fetched] of [['the key asked for',[{...jwk,kid:'fetched-39',[member]:value}]],['another key',[jwk,{...jwk,kid:'fetched-39'},{...rest,kid:'other-39',alg:'EdDSA',[member]:value}]],['inside a member of the key asked for',[{...jwk,kid:'fetched-39',x5c:['AA',{note:{[member]:value}}]}]]]) {
+    const g=fixture(),row=()=>g.core.db.prepare('SELECT json,refreshes FROM issuers WHERE account=?').get(A),was=row(),kid=expired?jwk.kid:'fetched-39';
+    if(expired)g.time(g.now()+3601);
+    let fetches=0;g.core.keyRefresh=()=>{fetches++;return structuredClone(fetched);};
+    const send=kid=>call(g,{...g.req(),receipt:sign(claims(g),{alg:'EdDSA',kid,typ:'approval-receipt+jwt'})}),first=send(kid),again=send(kid),label=`${member} ${value===d?'real':JSON.stringify(value)}, ${place}, ${expired?'expired cache':'unknown kid'}`;
+    const kept=JSON.stringify([first,again,g.core.records(),g.core.db.prepare('SELECT * FROM issuers').all()]);
+    if(first.approval?.error!=='approval_unavailable'||again.approval?.error!==(expired?'approval_unavailable':'approval_invalid')||fetches!==1||row().json!==was.json||[secret,d].some(x=>kept.includes(x))||g.count())stored.push(`${label}: ${first.approval?.error??'ran'}`);
+    // The keys held before still verify while their time lasts.
+    if(!expired&&!send(jwk.kid).ok)stored.push(label+': a key held before no longer verifies');
+  }
+  assert.deepEqual(stored,[],'a fetched key with a private member');
+  const h=fixture();h.core.keyRefresh=()=>[{...jwk,kid:'fetched-39'}];
+  assert(call(h,{...h.req(),receipt:sign(claims(h),{alg:'EdDSA',kid:'fetched-39',typ:'approval-receipt+jwt'})}).ok,'a fetched public key verifies');
+  // The behaviour that the refusal above follows: a fetch that gives no list of keys.
+  const n=fixture(),before=n.core.db.prepare('SELECT json FROM issuers WHERE account=?').get(A).json;n.core.keyRefresh=()=>undefined;
+  err(n,call(n,{...n.req(),receipt:sign(claims(n),{alg:'EdDSA',kid:'fetched-39',typ:'approval-receipt+jwt'})}),'approval_unavailable');assert.equal(n.core.db.prepare('SELECT json FROM issuers WHERE account=?').get(A).json,before);
   const sor2=new Sor(f.db),c2=new Core(sor2,f.options);
   try {const req=approved(f);f.core.admin(admin,'issuer',{account:A,issuer:ISSUER,keys:[],operations:[OP],types:['person']});err(f,call(f,req),'approval_invalid');assert.equal(c2.handle(req).approval.error,'approval_invalid');f.core.admin(admin,'removeIssuer',{account:A,issuer:ISSUER});assert.equal(c2.handle(req).approval.error,'approval_invalid');}finally{sor2.close();}
   return na('Cache bounds, refresh throttling and immediate revocation pass on two connections; every instance in a deployment cannot be exercised here.');
@@ -344,7 +438,8 @@ async function test45() {
   const cov=()=>setup({preconditions:true,stateKey:vectors.state_manifest_hmac_key});
   const used=f=>f.core.db.prepare('SELECT count(*) n FROM used').get().n;
   const approve=async(f,r)=>{const id=ask(f,r),b=browser(f);await b.login();await b.show(id);await b.decide(id,'approve');};
-  // Obtain an approval for an update, change the record, then send the approved request.
+  // Obtain an approval for an update, change fields of the record that the precondition
+  // binds (the request sets both), then send the approved request.
   const f=cov(),r=req(f);
   const first=call(f,r);assert.equal(first.approval.error,'approval_required');
   // The state_hash in the preconditions of the first refusal, before the record is
@@ -373,10 +468,14 @@ async function test45() {
   assert(['approval_required','conflict'].includes(hout.approval.error),'the same rule applies: '+hout.approval.error);
   assert.equal(h.count(),0,'no write');assert.equal(used(h),0,'no consumption');
   // Where the system of record supports conditional writes, force a change between
-  // verification and the write: expect no write.
+  // verification and the write: the system of record refuses the write, and this server can
+  // establish that reason, so the answer is conflict (S28, S64). Without a conditional
+  // write, tests 290 to 295 apply.
   const k=cov(),kr=req(k);await approve(k,kr);
-  k.sor.inject('before-write',()=>{k.core.db.prepare('UPDATE records SET version=version+1 WHERE account=?').run(A);});
+  k.sor.inject('before-write',()=>{k.core.db.prepare('UPDATE records SET properties=?,version=version+1 WHERE account=? AND id=?').run(JSON.stringify({lifecycle_stage:'lead',owner:'changed-by-another-path'}),A,'rec-EXAMPLE-42');});
   err(k,call(k,kr),'conflict');assert.equal(k.count(),0,'no write');
+  assert.equal(k.sor.get(A,'rec-EXAMPLE-42').properties.owner,'changed-by-another-path','the value the other path wrote stays');
+  assert.equal(used(k),1,'the approval stays consumed');
 }
 async function test46() {
   // Draft 0.2 (S19, S29, S61, S68(3), S69(4)): the server-issued profile, a reader.
@@ -712,9 +811,9 @@ async function test54() {
 async function test55() {
   const f=fixture();
   const handler=createHandler({core:f.core,sor:f.sor,account:A,principal:P,pending:f.core.pending});
-  const send=async authorization=>{
+  const send=async(authorization,url='/records')=>{
     const headers=authorization?{authorization}:{};
-    const req=Readable.from([JSON.stringify(args())]);Object.assign(req,{method:'PATCH',url:'/records',headers,rawHeaders:[]});
+    const req=Readable.from([JSON.stringify(args())]);Object.assign(req,{method:'PATCH',url,headers,rawHeaders:[]});
     let status,responseHeaders,payload;
     await handler(req,{writeHead(s,h){status=s;responseHeaders=h;},end(b){payload=b;}});
     return {status,headers:responseHeaders,body:payload};
@@ -730,6 +829,13 @@ async function test55() {
   const right=await send('Bearer '+process.env.VA_PATH_TOKEN);
   assert.equal(right.status,403);
   assert.equal(JSON.parse(right.body).approval.error,'approval_required');
+  // S4: the mapping is the request targets that the core takes for it, and no other address.
+  // Off: http-mapping-by-prefix.
+  for(const url of ['/records_x','/recordset/1','/./records','/x/../records']) {
+    const known=f.core.records().length,r=await send('Bearer '+process.env.VA_PATH_TOKEN,url);
+    assert.equal(r.status,404,url+' is not the mapping: '+r.status);assert.equal(f.core.records().length,known,url+' reached the core');
+  }
+  for(const url of ['/records/x','/records?x=1'])assert.equal((await send('Bearer '+process.env.VA_PATH_TOKEN,url)).status,403,url+' is the mapping');
 }
 const tests=[test01,test02,test03,test04,test05,test06,test07,test08,test09,test10,test11,test12,test13,test14,test15,test16,test17,test18,test19,test20,test21,test22,test23,test24,test25,test26,test27,test28,test29,test30,test31,test32,test33,test34,test35,test36,test37,test38,test39,test40,test41,test42,test43,test44,test45,test46,test47,test48,test49];
 const names=['Missing approval','Approval field does nothing without an approval','Approval field does nothing with an approval','Valid approval runs once','Replay','Concurrent replay','Replay after restart and near expiry','Changed argument','Reordered members','Other tool','Other account','Other principal','Client-supplied target','Input outside the change object','Wrong audience','Times','Tampered payload','Keys','Malformed receipt fails closed','Two receipts','Unsafe input','Approver type not allowed','Issuer scope','Policy and grant are recorded as such','Grant limit','Grant terms are fixed','Counting','Execution failure','Unknown outcome','Unavailable','An approval is not a permission','No opt-out','Refusals are recorded and leak nothing','The connection cannot approve','Approved change only','Approver permission','Pending records','Settings are administrative','Key freshness','Issuer object and proofs','Person action and timing','Grant terms','Registered policy','Decision lookup','Stale approval','Update by query','Partial batch failure','Client decline','Denial'];
@@ -761,7 +867,18 @@ const stage19=casesJ({helpers:additions.helpers,fixture,call,A,P,admin,sdk});tes
 const stage20=casesL({helpers:additions.helpers,fixture,call,A,P,admin,sdk});tests.push(...stage20.tests);names.push(...stage20.names);
 const stage21=casesM({helpers:additions.helpers,fixture,call,A,P,admin,sdk});tests.push(...stage21.tests);names.push(...stage21.names);
 const stage22=casesN({helpers:additions.helpers,fixture,call,A,P,admin,sdk});tests.push(...stage22.tests);names.push(...stage22.names);
-// The number of a test is its registration position. Every test CONFORMANCE.md numbers must
+// CONFORMANCE.md's Draft 0.4 tests, from 287, are written in several files and some of their
+// numbers are unused, so each of these stages gives the number of each of its tests. The number
+// of every test registered before them is its registration position.
+const numbers=tests.map((_,i)=>i+1), positional=numbers.length;
+// Tests 287 to 295: the check before a write and the checked, not atomic mode.
+const stage23=casesO({helpers:additions.helpers,call,A,P,admin});tests.push(...stage23.tests);names.push(...stage23.names);numbers.push(...stage23.numbers);
+// Tests 298 to 300, 330, 331, 336 and 337: the distinguishing argument, two identical requests
+// under a grant, and a lapsed approval.
+const stage24=casesP({helpers:additions.helpers,call,A,P,sdk});tests.push(...stage24.tests);names.push(...stage24.names);numbers.push(...stage24.numbers);
+// Tests 310, 312 and 332 to 335: settings, grant state and the approval page.
+const stage25=casesQ({helpers:additions.helpers,fixture,call,A,P,admin,sdk});tests.push(...stage25.tests);names.push(...stage25.names);numbers.push(...stage25.numbers);
+// The number of a test up to 286 is its registration position. Every test CONFORMANCE.md numbers must
 // be at that position with that short name, so a test inserted or removed anywhere before it
 // makes this check fail instead of silently shifting every later number.
 function conformanceCheck() {
@@ -779,22 +896,32 @@ function conformanceCheck() {
     const registered=names[number-1];
     if(title!==undefined && registered!==title) problems.push(`test ${number}: registered "${registered}", CONFORMANCE.md says "${title}"`);
   }
+  // A test registered with its own number carries the title CONFORMANCE.md gives that number.
+  for(const [i,number] of numbers.entries()) if(i>=positional) {
+    const title=new RegExp(`^${number}\\. \\*\\*(.+?)\\.\\*\\*`,'m').exec(md)?.[1];
+    if(names[i]!==title) problems.push(`test ${number}: registered "${names[i]}", CONFORMANCE.md says "${title}"`);
+  }
+  if(tests.length!==names.length||tests.length!==numbers.length) problems.push('a test has no name or no number');
+  if(new Set(numbers).size!==numbers.length) problems.push('two tests are registered with one number');
   if(problems.length) throw Error('CONFORMANCE.md numbering: '+problems.join('; '));
 }
 conformanceCheck();
 const rows=[];
+// VA_ONLY=33,290,330 runs only those test numbers (for work on one area); it never writes RESULTS.md.
+const only=process.env.VA_ONLY?new Set(process.env.VA_ONLY.split(',').map(Number)):null;
 for(let n=0;n<tests.length;n++) {
+  if(only&&!only.has(numbers[n])) continue;
   let status='PASS',reason='';
   try {const r=await tests[n]();if(r){status=r.status;reason=r.reason;}}
   catch(e){status='FAIL';reason=e.message.replace(/\s+/g,' ').slice(0,450);if(process.env.VA_DEBUG)console.error(e.stack);}
   finally {
     // Ledger check (test/ledger-check.mjs): the books of every fixture balance after the test.
-    const ledger=ledgerEnabled()?fixtures.flatMap(f=>ledgerCheck(f,{number:n+1,name:names[n]})):[];
+    const ledger=ledgerEnabled()?fixtures.flatMap(f=>ledgerCheck(f,{number:numbers[n],name:names[n]})):[];
     if(ledger.length){reason=(status==='FAIL'?reason+' | ':'')+'ledger: '+ledger.join('; ').slice(0,900);status='FAIL';}
     for(const f of fixtures){try{f.sor.close();}catch{}rmSync(f.dir,{recursive:true,force:true});}fixtures=[];}
-  rows.push({number:n+1,name:names[n],status,reason});
+  rows.push({number:numbers[n],name:names[n],status,reason});
 }
 const counts=Object.fromEntries(['PASS','FAIL','NOT AUTOMATED','NOT IMPLEMENTED'].map(s=>[s,rows.filter(r=>r.status===s).length]));
 const summary=`SUMMARY: PASS=${counts.PASS} FAIL=${counts.FAIL} NOT AUTOMATED=${counts['NOT AUTOMATED']} NOT IMPLEMENTED=${counts['NOT IMPLEMENTED']}`;
 const report=['| Test | Short name | Status | Reason |','|---|---|---|---|',...rows.map(r=>`| ${r.number} | ${r.name} | ${r.status} | ${r.reason.replaceAll('|','\\|')} |`),'',summary,''].join('\n');
-console.log(report);if(process.env.VA_REPORT!=='0')writeFileSync('RESULTS.md',report);if(counts.FAIL)process.exitCode=1;
+console.log(report);if(process.env.VA_REPORT!=='0'&&!only)writeFileSync('RESULTS.md',report);if(counts.FAIL)process.exitCode=1;

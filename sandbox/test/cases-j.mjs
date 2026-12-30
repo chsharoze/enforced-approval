@@ -222,6 +222,10 @@ export function cases({helpers:{setup,req,ask,browser},fixture,call,A,P,admin,sd
         assert.equal(typeof printed.config_hash,'string');
         assert.deepEqual(Object.keys(printed).filter(k=>REGISTRY.some(e=>e.name===k)).sort(),REGISTRY.map(e=>e.name).sort(),'the CLI prints exactly the registry settings in force');
         assert.equal(printed.approver_model,'permission');
+        assert(!Object.hasOwn(printed,'issuers'),'the view of the whole deployment is no account\'s record');
+        const own=spawnSync(process.execPath,[path.resolve('src/deployment-record.mjs')],{cwd:process.cwd(),env:{...process.env,VA_ADMIN:admin,VA_DB:db,VA_ACCOUNT:'acct-EXAMPLE-0001'},encoding:'utf8',timeout:15000});
+        assert.equal(own.status,0,'the deployment record CLI exits 0 for an account: '+own.stderr);
+        assert.equal(JSON.parse(own.stdout).issuers?.length,1,'with VA_ACCOUNT the CLI prints the record of the account, its issuers included');
       } finally { rmSync(dir,{recursive:true,force:true}); }
     },
     // 208. Item 4 (S30, S31): a denial or a cancellation locks the change for at most one

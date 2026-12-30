@@ -33,7 +33,7 @@ export function build(r) {
   const type=z.string().describe('Object type, for example contact');
   // S69(4): the distinguishing argument in default and covered modes. Its only effect is
   // to tell one intended write from another; it never changes what the write does.
-  const distinguishing={change_tag:z.string().optional().describe('Distinguishes one intended write from another identical one. Use a new value for a new write after an earlier attempt; it changes nothing the write does.')};
+  const distinguishing={change_tag:z.string().optional().describe('Optional. Distinguishes one intended write from another identical one; it changes nothing the write does. When a request is sent again for the same write, keep this argument as it was, present or absent. A new value asks for another write.')};
   // S4/S34 (CONFORMANCE test 58): a member the schema does not document is
   // never removed, at any level. Every object below is a passthrough object, and the guard
   // hands the core the arguments exactly as the client sent them, so an undocumented
@@ -42,10 +42,10 @@ export function build(r) {
   const tools={
     manage_records:{description:'Update synthetic CRM records by id. Before every update, show the proposed changes to the user and get explicit approval.',shape:{objectType:type,action:z.enum(['update']).optional(),records:z.array(entry({id:z.string(),properties:props})).describe('Records to change'),...distinguishing}},
     update_by_query:{description:'Update every synthetic CRM record of a type whose properties equal the filter. Before every update, show the proposed changes to the user and get explicit approval.',shape:{objectType:type,filter:props.describe('Property names and the values they must equal'),set:props,...distinguishing}},
-    create_record:{description:'Create one synthetic CRM record. Before every create, show the proposed record to the user and get explicit approval.',shape:{objectType:type,id:z.string().describe('Identifier for the new record'),properties:props,...distinguishing}},
+    create_record:{description:'Create one synthetic CRM record. Before every create, show the proposed record to the user and get explicit approval.',shape:{objectType:type,id:r.sor.assignIds?z.string().optional().describe('Identifier for the new record. Leave it out to have the system of record assign one'):z.string().describe('Identifier for the new record'),properties:props,...distinguishing}},
     delete_records:{description:'Delete synthetic CRM records by id. Before every delete, show the records to the user and get explicit approval.',shape:{objectType:type,records:z.array(entry({id:z.string()})),...distinguishing}},
   };
-  if (r.core.settings().preconditions) tools.copy_record_owner={description:'Copy the current owner of one synthetic CRM record to another. The server copies the source owner into the approved arguments.',shape:{objectType:type,source:z.string().describe('Source record identifier'),target:z.string().describe('Target record identifier'),...distinguishing}};
+  if (r.core.settings('tools').preconditions) tools.copy_record_owner={description:'Copy the current owner of one synthetic CRM record to another. The server copies the source owner into the approved arguments.',shape:{objectType:type,source:z.string().describe('Source record identifier'),target:z.string().describe('Target record identifier'),...distinguishing}};
   // Every registered tool's input schema is kept here so the guard below can validate
   // arguments the way the SDK would before it runs.
   const schemas=new Map();
@@ -75,13 +75,15 @@ export function build(r) {
     if(!paths.length)return properties??{};
     const kept=paths.filter(path=>decision.mayReadField(path));
     if(kept.length===paths.length)return properties;
-    const out={};
+    // Without a prototype, a field named `constructor` or `__proto__` is a field like any other
+    // and not what every object of this process shares. Off: read-inherits-names.
+    const group=()=>mutated('read-inherits-names')?{}:Object.create(null),out=group();
     for(const path of kept){
       const keys=path.slice(1).split('/').map(k=>k.replaceAll('~1','/').replaceAll('~0','~'));
       let src=properties,dst=out;
       for(let i=0;i<keys.length;i++){
         if(i===keys.length-1)dst[keys[i]]=src[keys[i]];
-        else{dst[keys[i]]??={};dst=dst[keys[i]];src=src[keys[i]];}
+        else{dst[keys[i]]??=group();dst=dst[keys[i]];src=src[keys[i]];}
       }
     }
     return out;
@@ -170,7 +172,7 @@ export function build(r) {
     if (r.pending && result.approval?.error==='approval_required' && result.approval.approval_url && !(answered&&mutated('refusal-drops-link-after-elicitation')) && !(cancelled&&mutated('cancel-hides-link')))
       result.approval.message+=' Approval page: '+result.approval.approval_url;
     // Off: reask-refusal-drift makes successive covered refusals differ at a fixed clock.
-    if(result.approval?.error==='approval_required' && r.core.settings().preconditions && mutated('reask-refusal-drift'))result.approval.message+=' Refusal '+(++refusalSequence)+'.';
+    if(result.approval?.error==='approval_required' && mutated('reask-refusal-drift') && r.core.settings().preconditions)result.approval.message+=' Refusal '+(++refusalSequence)+'.';
     // Off: these messages wrongly disclose the retained approval URL after use or failure.
     if(mutated('link-on-consumed') && result.result?.recorded_outcome) {
       const row=r.core.db.prepare("SELECT id FROM pending WHERE principal=? AND status='consumed' ORDER BY rowid DESC LIMIT 1").get(r.principal);

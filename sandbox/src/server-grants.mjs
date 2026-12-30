@@ -2,7 +2,7 @@ import { grantState } from './presentation.mjs';
 import crypto from 'node:crypto';
 import { OP, QUERY, CREATE, mutated, RECHECK_CONSUMPTION } from './core.mjs';
 import { hash, object } from './json.mjs';
-import { fields, hasArray, identifiers } from './fields.mjs';
+import { fields, hasArray, identifiers, recordCount } from './fields.mjs';
 import { authorize } from './authorize.mjs';
 export const THESE='these_records', ANY='any_record';
 export const finite=cfg=>object(cfg)&&Number.isSafeInteger(cfg.maxRecords)&&cfg.maxRecords>0&&Number.isSafeInteger(cfg.maxSeconds)&&cfg.maxSeconds>0&&cfg.maxSeconds<8640000000000&&(cfg.anyRecord===undefined||typeof cfg.anyRecord==='boolean');
@@ -13,7 +13,7 @@ export class ServerGrants {
   }
   config(c) {return this.core.settings().grantConfig?.[c.account]?.[c.operation];}
   classify(c,resolved,{assumeDefined=false}={}) {
-    const a=c.arguments,keys=Object.keys(a);let selectors,count,creating=false;
+    const a=c.arguments,keys=Object.keys(a);let selectors,creating=false;
     // S69(4): the distinguishing argument is not a selector, a
     // field or a record identifier; it is left out of a grant's terms and of matching.
     // Reuse distinguishing-breaks-grant; the default-only Off name exercises the same rule.
@@ -22,17 +22,17 @@ export class ServerGrants {
     if(c.operation===OP) {
       if(keys.some(k=>!['objectType','action','records',...dta].includes(k))||typeof a.objectType!=='string'||!['update','create'].includes(a.action)||!Array.isArray(a.records))return;
       if(a.records.some(r=>!object(r)||typeof r.id!=='string'||Object.keys(r).some(k=>!['id','properties'].includes(k))||!object(r.properties)||hasArray(r.properties)))return;
-      selectors={objectType:a.objectType,action:a.action};count=a.records.length;creating=a.action==='create';
+      selectors={objectType:a.objectType,action:a.action};creating=a.action==='create';
     }else if(c.operation===QUERY) {
       if(keys.some(k=>!['objectType','filter','set',...dta].includes(k))||typeof a.objectType!=='string'||!object(a.filter)||!object(a.set)||hasArray(a.set)||!c.resolved||!Array.isArray(resolved))return;
-      selectors={objectType:a.objectType,filter:a.filter};count=c.resolved.count;
+      selectors={objectType:a.objectType,filter:a.filter};
     }else if(c.operation===CREATE) {
       if(keys.some(k=>!['objectType','id','properties',...dta].includes(k))||typeof a.objectType!=='string'||typeof a.id!=='string'||!object(a.properties)||hasArray(a.properties))return;
-      selectors={objectType:a.objectType,action:'create'};count=1;creating=true;
+      selectors={objectType:a.objectType,action:'create'};creating=true;
     }else return;
     if(defaultMode&&mutated('default-tag-in-grant-terms')&&Object.hasOwn(a,'change_tag'))selectors.change_tag=a.change_tag;
     const props=a.records?.map(r=>r.properties)??[a.set??a.properties??{}];if(!assumeDefined&&!props.every(v=>this.core.sor.defined(a.objectType,v)))return;
-    const names=fields(c),records=identifiers(c,resolved);if(!Number.isSafeInteger(count)||count<0||!names.length)return;
+    const count=recordCount(c),names=fields(c),records=identifiers(c,resolved);if(!Number.isSafeInteger(count)||count<0||!names.length)return;
     return {selectors,fields:names,count,records,creating};
   }
   get(id) {const r=this.db.prepare('SELECT * FROM server_grants WHERE id=?').get(id);return r&&{...JSON.parse(r.json),charged:r.charged,revoked:r.revoked};}
@@ -41,7 +41,10 @@ export class ServerGrants {
     // S33/S46: the maker of a grant must hold the permission to make the change.
     if(!person?.authenticated||!finite(cfg)||!s||(!mutated('grant-skips-permission')&&!authorize(this.core.sor,person,{change,records:s.records},'grant').allowed))return;
     const shapes=[...(!s.creating?[THESE]:[]),...(cfg.anyRecord||mutated('grant-any-record-without-config')?[ANY]:[])];if(!shapes.length)return;
-    return {principal:change.principal,account:change.account,audience:change.audience,operation:change.operation,selectors:s.selectors,fields:s.fields,shapes,records:s.creating?[]:s.records,max_records:cfg.maxRecords,max_expires:this.core.now()+cfg.maxSeconds};
+    // S18: the ceilings of the settings hold for the grant that is made as for one that exists.
+    // Off: grant-offer-ignores-ceiling.
+    const {grantChargeLimit,grantSecondsLimit}=mutated('grant-offer-ignores-ceiling')?{grantChargeLimit:Infinity,grantSecondsLimit:Infinity}:this.core.settings();
+    return {principal:change.principal,account:change.account,audience:change.audience,operation:change.operation,selectors:s.selectors,fields:s.fields,shapes,records:s.creating?[]:s.records,max_records:Math.min(cfg.maxRecords,grantChargeLimit),max_expires:this.core.now()+Math.min(cfg.maxSeconds,grantSecondsLimit)};
   }
   create(change,person,max_records,expires,displayed_at,shape=ANY,resolved,auditExtra={}) {
     const t=this.offer(change,person,resolved);if(!t)throw Error('permission_denied');
@@ -62,7 +65,7 @@ export class ServerGrants {
     const s=this.classify(change,resolved);
     // Item 3 (S18, S35, S84): the grant-record and grant-second limits are ceilings on
     // every grant, existing ones included. Tightening a ceiling is applied to the grant at
-    // once and written down on the grant (tighten below), so an existing grant's effective
+    // once and written down on the grant (Core.tightenGrants), so an existing grant's effective
     // record limit and expiry are its own stored terms. Matching then reads those stored
     // terms, so a later loosening of the ceiling never restores the authority a tightening
     // took away (item 2). Off: grant-tightening-not-stored leaves the old ceiling in the
@@ -87,29 +90,12 @@ export class ServerGrants {
       (g.effect_hash===undefined||g.effect_hash===this.core.effectHash())&&
       (mutated('grant-ignores-limit')||g.charged+s.count<=effectiveRecords);
   }
-  match(change,resolved,exclude=[]) {return this.db.prepare('SELECT id FROM server_grants WHERE account=? ORDER BY rowid').all(change.account).filter(r=>!exclude.includes(r.id)).map(r=>this.get(r.id)).find(g=>this.matches(g,change,resolved));}
-  // S84: "Loosening a setting MUST NOT ... widen an existing approval or grant." Tightening
-  // a ceiling takes effect at once, so the tightened limit is written down on the grant
-  // itself: its effective record limit and expiry are lowered and stored. A later loosening
-  // of the ceiling therefore finds the tightened grant and restores no earlier authority.
-  // `made_at` and every other term are unchanged, and a grant already expired or revoked is
-  // left as it is. Off: grant-tightening-not-stored.
-  tighten(oldSettings,newSettings=this.core.settings()) {
-    if (mutated('grant-tightening-not-stored')) return;
-    const recordCeiling=Number.isSafeInteger(newSettings.grantChargeLimit)?newSettings.grantChargeLimit:Infinity;
-    const secondCeiling=Number.isSafeInteger(newSettings.grantSecondsLimit)?newSettings.grantSecondsLimit:Infinity;
-    const oldRecords=Number.isSafeInteger(oldSettings?.grantChargeLimit)?oldSettings.grantChargeLimit:Infinity;
-    const oldSeconds=Number.isSafeInteger(oldSettings?.grantSecondsLimit)?oldSettings.grantSecondsLimit:Infinity;
-    // Only a tightening of a ceiling lowers anything; a loosening leaves every grant alone.
-    if (recordCeiling>=oldRecords && secondCeiling>=oldSeconds) return;
-    for (const row of this.db.prepare('SELECT id,json FROM server_grants').all()) {
-      const g=JSON.parse(row.json); let changed=false;
-      if (recordCeiling<oldRecords && g.max_records>recordCeiling) { g.max_records=recordCeiling; changed=true; }
-      const storedExpiry=g.expires, tightenedExpiry=secondCeiling<oldSeconds ? Math.min(storedExpiry,(g.made_at??0)+secondCeiling) : storedExpiry;
-      if (tightenedExpiry<storedExpiry) { g.expires=tightenedExpiry; changed=true; }
-      if (changed) this.db.prepare('UPDATE server_grants SET json=? WHERE id=?').run(JSON.stringify(g),row.id);
-    }
-  }
+  // S34: a request that differs only in the distinguishing argument from one that is pending, or
+  // approved and not used, or locked, or whose outcome is not known, matches no grant. charge()
+  // asks again inside the unit of S35. Off: grant-ignores-earlier-request removes the rule in
+  // both places.
+  barred(change) {return !mutated('grant-ignores-earlier-request')&&this.core.pending.earlierRequestBars(change);}
+  match(change,resolved,exclude=[]) {const g=this.db.prepare('SELECT id FROM server_grants WHERE account=? ORDER BY rowid').all(change.account).filter(r=>!exclude.includes(r.id)).map(r=>this.get(r.id)).find(g=>this.matches(g,change,resolved));return g&&!this.barred(change)?g:undefined;}
   // S48/S65 and Section 3: which property definitions exist is told only
   // to a principal established to see them. For any other principal the reason is
   // computed as if every property the request names were defined, so a restricted
@@ -117,6 +103,7 @@ export class ServerGrants {
   explain(change,resolved,{definitions=true}={}) {
     const g=this.db.prepare('SELECT id FROM server_grants WHERE account=? ORDER BY rowid DESC').all(change.account).map(r=>this.get(r.id)).find(g=>g.principal===change.principal&&g.operation===change.operation);
     if(!g)return;
+    if(this.barred(change))return {status:'outside',message:'The standing grant does not cover this change now, because an earlier request that differs only in its change tag is waiting for a decision, was approved and is not yet used, was denied or declined, or its outcome is not known.'};
     const state=grantState(g,this.core.now()),s=this.classify(change,resolved,{assumeDefined:!definitions&&!mutated('grant-status-reveals-definitions')});
     if(state==='revoked')return {status:'revoked',message:'The newest standing grant was revoked.'};
     if(state==='expired')return {status:'expired',message:'The newest standing grant has expired.'};
@@ -145,7 +132,14 @@ export class ServerGrants {
       if (mutated('person-decision-excludes-grant')) throw Object.assign(Error('person decided first'),{code:'server_grant_unavailable'});
       throw RECHECK_CONSUMPTION;
     }
+    // S67: a record of the context that was created, shown or decided after this request read
+    // record state, and holds another state, is not closed on that older read; the request
+    // reads again. Off: grant-charge-uses-late-read.
+    if (p.covered&&!mutated('grant-charge-uses-late-read')&&
+        rows.some(row=>['pending','approved'].includes(row.status)&&row.hash!==p.change_hash&&this.core.pending.fresherThan(row,p))) throw RECHECK_CONSUMPTION;
     const g=this.get(c.grant.id);if(!g||!this.matches(g,p.change,p.records))throw Object.assign(Error('grant no longer matches'),{code:'server_grant_unavailable'});
+    // Off: grant-unit-ignores-earlier-request asks this only when the grant is matched.
+    if(!mutated('grant-unit-ignores-earlier-request')&&this.barred(p.change))throw Object.assign(Error('earlier request not settled'),{code:'server_grant_unavailable'});
     const now=this.core.now();
     if(p.covered&&!ctx) {
       ctx={token:crypto.randomBytes(24).toString('hex'),request_key:p.request_key,principal:req.principal,created:now,expires:now+settings.pendingLifetime,status:'open'};
@@ -168,7 +162,9 @@ export class ServerGrants {
     // own it.
     for (const x of rows) {
       if (x.id===c.jti || !['pending','approved'].includes(x.status)) continue;
-      if (this.core.pending.supersedeDisallowedApproval(x,req.operation,settings)) continue;
+      // S85, S35: also where a setting had voided the approval, its page says what S68(6)
+      // states. Off: close-at-charge-names-setting closes it as a settings change instead.
+      if (mutated('close-at-charge-names-setting')&&this.core.pending.supersedeDisallowedApproval(x,req.operation,settings)) continue;
       if (mutated('supersede-deletes-record')) this.db.prepare('DELETE FROM pending WHERE id=?').run(x.id);
       else this.core.pending.supersede(x.id);
     }
@@ -182,11 +178,22 @@ export class ServerGrants {
   administrator(account,person) {return person?.authenticated&&(this.core.settings().pageAdministrators?.[account]??[]).includes(person.id);}
   list(account,person) {
     if(!authorize(this.core.sor,person,{account},'view').allowed)throw Error('permission_denied');
-    return this.db.prepare('SELECT id FROM server_grants WHERE account=?').all(account).map(r=>this.get(r.id)).filter(g=>g.granted_by===person.id||this.administrator(account,person));
+    const held=this.db.prepare('SELECT id FROM server_grants WHERE account=?').all(account).map(r=>this.get(r.id)),own=held.filter(g=>g.granted_by===person.id);
+    // S37, S81: while no setting can be read a person gets the grants they made and no other. Who
+    // is an administrator is a setting, so one who made none is refused, not shown an empty list.
+    // Off: maker-lists-nothing-while-unread.
+    if(!this.core.settings('grants')&&own.length&&!mutated('maker-lists-nothing-while-unread'))return own;
+    this.core.requireSettings('grant-pages-run-on-defaults');
+    return held.filter(g=>g.granted_by===person.id||this.administrator(account,person));
   }
+  // S37, S81: the person who made a grant can revoke it also while no setting can be read: that
+  // takes no setting and only restricts. Whether anyone else is an administrator cannot be
+  // told then, so they are refused, whether or not there is such a grant.
   revoke(account,id,person) {
     this.db.exec('BEGIN IMMEDIATE');try {
-      const g=this.get(id);if(!g||g.account!==account||!authorize(this.core.sor,person,{account},'view').allowed||(g.granted_by!==person.id&&!this.administrator(account,person)))throw Error('permission_denied');
+      const g=this.get(id),member=authorize(this.core.sor,person,{account},'view').allowed,held=g?.account===account,maker=held&&g.granted_by===person?.id;
+      if(member&&!maker)this.core.requireSettings('grant-pages-run-on-defaults');
+      if(!held||!member||(!maker&&!this.administrator(account,person)))throw Error('permission_denied');
       this.db.prepare('UPDATE server_grants SET revoked=? WHERE id=?').run(this.core.now(),id);
       this.core.audit('decision',{principal:person.id,operation:g.operation},{grant_id:id,grant_shape:g.shape,approver_id:person.id},'revoked');this.db.exec('COMMIT');
     }catch(e){this.db.exec('ROLLBACK');throw e;}

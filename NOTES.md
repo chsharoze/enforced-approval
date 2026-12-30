@@ -1,6 +1,6 @@
 # Enforced Approval: Notes
 
-Draft 0.3, 2026-12-07. Author: Sharoze Iftikhar. Informative. Nothing in this
+Draft 0.4, 2026-12-30. Author: Sharoze Iftikhar. Informative. Nothing in this
 document is a requirement.
 
 ## 1. Migrating from an AI-set confirmation argument
@@ -36,6 +36,11 @@ wide. A compromised server. A stolen issuer key or a dishonest issuer. Writes th
 the same data: the guard has to sit on every path the agent's credential can reach. Reads. Side
 effects the system of record adds to an approved write. A change that was correct when approved and
 wrong when executed because the record changed in between, unless the operation uses `preconditions`.
+In the checked, not atomic mode of S28 a change to the record after the check is not detected either.
+
+**Once is not exactly once.** An approval is used at most once. That does not make the effect of the
+write happen exactly once. A write whose outcome is unknown is not sent again (S25), so under one
+approval an effect can be missing or unknown, but the server never doubles it.
 
 **Other considerations.** The change hash covers the server, the account and the principal, so an
 approval cannot be replayed elsewhere or by another principal. Agents that share one credential are
@@ -66,9 +71,9 @@ calls arrived from the same family's agent runtime, on revision 2026-07-28.
 - Its tool calls declared URL mode elicitation. Its setup connections did not. This is why capabilities
   are read per request.
 - It showed the approval link in a card with decline, continue and open buttons, and waited for the
-  person. Choosing continue without opening the link sent `accept`. The server refused. A Draft 0.3
-  server answers such a request with the elicitation again, up to a bound it documents, and then
-  with the refusal (S91).
+  person. Choosing continue without opening the link sent `accept`. The server refused. Since Draft
+  0.3 a server answers such a request with the elicitation again, up to a bound it documents, and
+  then with the refusal (S91).
 - It sent `decline` when the person declined after approving on the page. This is why S30 forbids
   executing such a request.
 - The model set the confirmation argument to its confirmed value on every write, including one the
@@ -88,6 +93,8 @@ a text block.
 every `approval_required` message, `client_action` and `approval_stands`, and a client `cancel` that is
 no longer a decision) were exercised on one MCP client during development, on an earlier state of the
 draft. They were not run again on the final text.
+
+**Draft 0.4.** The final Draft 0.4 text has not been run live in any client.
 
 ## 5. Test vectors
 
@@ -110,33 +117,29 @@ expected hashes, agreed on all 13 vectors of that draft. That check has not been
 
 ## 6. Notes for the next draft
 
-These are known open points in Draft 0.3. They are informative and change no requirement.
+These are known open points in Draft 0.4. They are informative and change no requirement.
 
-- The context page still offers a decision form where no server-issued approver type is allowed.
-- Where S66 refuses a query for an account with no server-issued approver type, its wording needs
-  aligning with S72.
-- The consumption record carries the configuration identifier in force when it is written. That
-  identifier can be newer than the settings version the request was verified under (S13, S87).
-- The lifetime-tightening rule of S30 is tested only for operations that are not covered.
+- Section 2 of the core states what this specification leaves open about administrators and sign-in: how
+  administrators are appointed or replaced, and how the people who approve are signed in beyond S22,
+  S38, S52 and S75.
+- A request from a second principal for a write whose outcome is unknown, and a way for an operator to
+  learn the recorded outcome of a request without sending one, are open (open question 10 in Section 13
+  of the core).
+- A receipt does not carry the kind of write of an issuer's grant, so the server cannot check it and the
+  limit is the issuer's to keep (Section 7 of the signed-receipts profile). A claim for it would let the
+  server check.
 - One comparison of the settings version would let a server apply every setting change to requests in
   flight uniformly.
 - The approval page lets a person approve where only `grant` is an allowed type, and make a grant
   where only `person` is. Such an approval is closed on the next request and such a grant is not
   matched, so nothing runs under either, but the page should not offer the form.
-- Where a grant runs a change that a person's approval of a since-disallowed type also covered, the
-  old record's page says the approval was not used, not that the change ran under another approval
-  (S35).
 - For an approval of a disallowed type, a link that is past both its pending lifetime and the
   approval's own expiry shows the setting-changed page, not the page for an unknown or expired link
   (S58).
-- At the cap, a request that is refused does not close an approval of an operation that is not
-  covered that S85 voids, so reversing the configuration change makes that approval usable again
-  within its lifetime (S84).
-- Where S66 refuses, the approval page shows the general error text and not a page for that case (S58).
-- S13 names S66, S85 and Section 6 as requirements that a request in flight completes under; the
-  same holds for a change to the selection limit (S29) and to the state key (S61).
 - The reference server reads its settings more than once while it verifies one request. It does not
   hold one version for the whole verification.
-- Test 283 does not cover an empty list of approver types, a per-operation list, a query, or a
-  consumed or locked context. Test 286 does not tell apart a server that skips approved records when
-  the pending lifetime is tightened. Test 280 makes its S66 assertions depend on the answer it gets.
+
+## 7. Credit
+
+Comments on Draft 0.3 by two readers, DunimeTech and ronidas071, led to the rule of S28 that a write
+the system of record cannot make conditional is refused by default, and to related changes in Draft 0.4.

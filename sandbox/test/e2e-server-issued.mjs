@@ -6,6 +6,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import http from 'node:http';
 import { Sor } from '../src/sor.mjs';
 import { Core, OP } from '../src/core.mjs';
 import { fileURLToPath } from 'node:url';
@@ -225,6 +226,68 @@ try {
   const denial14=ref(await call('manage_records',otherArgs13('s13-deny')));
   const messageTexts=[...seen.map(s=>s.message),...[d,e,g,d2,exhausted,expired,after,otherRecord,extra,withPrompt,invalid,denial14].map(r=>ref(r)?.message),httpJson.approval?.message].map(m=>String(m??''));
   check('no refusal or elicitation message contains a bare seconds count',messageTexts.every(m=>!/\b\d+ seconds?\b/.test(m)),messageTexts.find(m=>/\b\d+ seconds?\b/.test(m))??'');
+
+  // Draft 0.4 over stdio, with the page over real HTTP. S4, S47, S51: an argument the
+  // operation does not define. Either the request is refused and the store is as it was, or a
+  // person approves it on the page, the request is sent again, and the store then holds
+  // exactly the write that the arguments the operation defines describe; the page showed the
+  // extra argument, outside its raw saved change. A request that ran with no approval fails:
+  // the first update below sets exactly the fields of the any-record grant made above for
+  // 's13-grant', which is still active, and its extra argument must make that grant not match (S34).
+  mode='accept-only';
+  const ACCOUNT='acct-EXAMPLE-0001';
+  const seed=(id,properties)=>{const sor=new Sor(db);try{sor.seed(ACCOUNT,id,properties);}finally{sor.close();}};
+  const stored=()=>Object.fromEntries(database.prepare('SELECT id,properties FROM records WHERE account=? ORDER BY id').all(ACCOUNT).map(r=>[r.id,JSON.parse(r.properties)]));
+  const canon=v=>JSON.stringify(v,(k,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(name=>[name,x[name]])):x);
+  async function extraArgument(label,tool,body,shown,expected) {
+    const before=stored(),writes=count(),first=await call(tool,body);
+    let branch,ok,detail;
+    if(ref(first)?.error==='approval_required'&&ref(first).approval_url) {
+      const seenPage=await approveInBrowser(ref(first).approval_url,'approve'),again=await call(tool,body),after=stored();
+      const page=seenPage.page.split('Raw saved change')[0],want=expected(structuredClone(before));
+      branch='approved on the page, then sent again';
+      ok=seenPage.status===200&&again.isError!==true&&!again.thrown&&shown.every(t=>page.includes(t))&&canon(after)===canon(want);
+      detail=`page status ${seenPage.status}; sent again: ${again.isError||again.thrown?'refused '+(ref(again)?.error??again.thrown):'ran'}; page showed ${JSON.stringify(shown.map(t=>page.includes(t)))}; store ${canon(after).slice(0,400)}; wanted ${canon(want).slice(0,400)}`;
+    } else {
+      branch=first.isError||first.thrown?'refused '+(ref(first)?.error??first.thrown):'ran without an approval';
+      ok=(first.isError===true||!!first.thrown)&&canon(stored())===canon(before)&&count()===writes;
+      detail=`first answer: ${branch}; writes ${count()-writes}`;
+    }
+    check(label+': refused, or approved on the page and written exactly as the arguments the operation defines say (S4, S47, S51)',ok,detail);
+    console.log('note '+label+': '+branch);
+  }
+  const kept='rec-EXAMPLE-d04-set',made='rec-EXAMPLE-d04-made',gone='rec-EXAMPLE-d04-gone';
+  seed(kept,{lifecycle_stage:'lead',owner:'d04-old'});seed(gone,{owner:'d04-keep'});
+  await extraArgument('MCP stdio, an update that also carries set','manage_records',
+    {objectType:'contact',action:'update',records:[{id:kept,properties:{lifecycle_stage:'customer',owner:'d04-legit'}}],set:{notes:'d04-extra-set'}},
+    ['<small>(set)</small>','d04-extra-set'],s=>{s[kept]={lifecycle_stage:'customer',owner:'d04-legit'};return s;});
+  await extraArgument('MCP stdio, create_record with an action that names a delete','create_record',
+    {objectType:'contact',action:'delete',id:made,properties:{owner:'d04-made'}},
+    ['<small>(action)</small></dt><dd>delete</dd>'],s=>{s[made]={owner:'d04-made'};return s;});
+  await extraArgument('MCP stdio, delete_records with an action that names a create and with properties','delete_records',
+    {objectType:'contact',action:'create',records:[{id:gone,properties:{owner:'d04-extra-entry'}}],properties:{notes:'d04-extra-top'}},
+    ['<small>(action)</small></dt><dd>create</dd>','d04-extra-entry','d04-extra-top'],s=>{delete s[gone];return s;});
+  // The HTTP mapping of this entry point (src/http.mjs) is recognised exactly. The request
+  // target is sent as written: fetch() would normalize /./records to /records.
+  const rawPatch=(target,body)=>new Promise((resolve,reject)=>{
+    const req=http.request({host:'127.0.0.1',port:PORT,method:'PATCH',path:target,headers:{authorization:'Bearer '+PATH_TOKEN,'content-type':'application/json'}},res=>{let t='';res.on('data',b=>{t+=b;});res.on('end',()=>resolve({status:res.statusCode,text:t}));});
+    req.on('error',reject);req.end(body);
+  });
+  const approvals=()=>JSON.stringify(database.prepare('SELECT id,status FROM pending ORDER BY id').all());
+  const addressBody=JSON.stringify(otherArgs13('d04-address',{notes:'uncovered'})),none=await rawPatch('/d04-no-such-address',addressBody);
+  for(const target of ['/records_x','/./records','/x/../records']) {
+    const before=canon(stored()),open=approvals(),writes=count(),r=await rawPatch(target,addressBody);
+    check('PATCH '+target+' is not the HTTP mapping: the answer for an address the server does not serve, and nothing is written',none.status===404&&r.status===404&&r.text===none.text&&canon(stored())===before&&approvals()===open&&count()===writes,r.status+' '+r.text.slice(0,160));
+  }
+  // The sandbox takes every target under /records for the generic mapping (src/fields.mjs
+  // toolOf, test 158), so this asserts what holds either way; the note prints the answer.
+  {
+    const target='/records/:delete_records',before=canon(stored()),open=approvals(),writes=count();
+    const r=await rawPatch(target,JSON.stringify({objectType:'contact',records:[{id:'rec-EXAMPLE-43'}]}));
+    let error;try{error=JSON.parse(r.text).approval?.error;}catch{}
+    check('PATCH '+target+' is not the delete_records tool: refused, no approval record, nothing written or deleted',r.status>=400&&error!=='approval_required'&&canon(stored())===before&&approvals()===open&&count()===writes,r.status+' '+r.text.slice(0,160));
+    console.log('note PATCH '+target+': status '+r.status+(error?' '+error:''));
+  }
 
 } finally {
   await client.close().catch(() => {}); database.close();web.kill();

@@ -457,6 +457,21 @@ export function cases({helpers:{setup,req,ask,browser,grant,concurrent},fixture,
       const replay=await b.decide(token,'approve');assert.deepEqual(replay,firstDecision,'the identical decision POST returns the first result');
       assert.equal(f.core.db.prepare('SELECT count(*) n FROM page_decisions WHERE record=?').get(current.id).n,decisions,'no second decision row');
       assert.equal(f.core.records().filter(x=>x.record_phase==='decision').length,auditDecisions,'no second approval was recorded');
+      // S50: the same holds after a denial, and after the grant made on the page was used. (An
+      // approval that was used is test 75's: a decision for a consumed record is refused.)
+      const failures=[];
+      for(const covered of [false,true])for(const decision of ['deny','grant'])try {
+        const x=setup({preconditions:covered}),xr=req(x,'repeated-117'),xid=ask(x,xr),xb=browser(x);
+        await xb.login();await xb.show(xid);
+        const more=decision==='grant'?{max_records:5,minutes:5}:{},first=await xb.decide(xid,decision,more);assert.equal(first.status,200,first.body);
+        assert.equal(call(x,xr).ok,decision==='grant','fixture: the request was answered as decided');
+        const rows=()=>JSON.stringify(['pending','contexts','page_decisions','server_grants','used','outcomes'].map(t=>x.core.db.prepare('SELECT * FROM '+t+' ORDER BY rowid').all())),before=rows(),chain=x.core.records().length;
+        const again=await xb.decide(xid,decision,more);
+        assert.deepEqual([again.status,again.body===first.body],[200,true],'the decision posted again returns the first result');
+        assert.equal((await xb.decide(xid,'approve')).status,403,'another decision is refused');
+        assert.equal(rows(),before,'nothing new is recorded');assert.equal(x.core.records().length,chain,'the chain has no new record');
+      } catch(e) {failures.push(decision+(covered?', covered: ':': ')+e.message.split('\n')[0]);}
+      assert.deepEqual(failures,[]);
     },
     // 118. Grant closes the pending record (S68(3), S70, S50, S33 to S35).
     async function grantClosesPending() {
@@ -550,7 +565,10 @@ export function cases({helpers:{setup,req,ask,browser,grant,concurrent},fixture,
       // Both intended writes carry the argument, at different values (S69(4)).
       const {g}=await grant(f,a);
       const first=call(f,a);assert(first.ok,JSON.stringify(first));assert.equal(f.count(),1);assert.equal(f.pending.grants.get(g.id).charged,1);
-      const second=call(f,b);assert(second.ok,JSON.stringify(second),'the second tag still matches the same grant');assert.equal(f.count(),2);assert.equal(f.pending.grants.get(g.id).charged,2);
+      // S34: the second is sent after the first was answered with its outcome recorded; while
+      // that outcome is unknown or in progress the second would match no grant (test 299).
+      assert.equal(f.core.outcomeByRequestKey(keyA)?.outcome,'success','the first request is answered and its outcome recorded');
+      const second=call(f,b);assert(second.ok,'the second tag still matches the same grant: '+JSON.stringify(second));assert.equal(f.count(),2);assert.equal(f.pending.grants.get(g.id).charged,2);
       const outcomes=f.core.db.prepare('SELECT request_key,change_hash FROM outcomes WHERE request_key IN (?,?) ORDER BY request_key').all(keyA,keyB);
       assert.equal(outcomes.length,2);assert.equal(new Set(outcomes.map(x=>x.change_hash)).size,2);assert(f.pending.grants.get(g.id).charged===2);
       assert(!Object.hasOwn(g.selectors,'change_tag'),'not a selector');assert(!g.fields.includes('change_tag'),'not a field');
@@ -562,27 +580,28 @@ export function cases({helpers:{setup,req,ask,browser,grant,concurrent},fixture,
       assert.equal(without.approval.error,'approval_required');assert(without.approval.approval_url);assert(without.approval.request_key);
       assert.equal(h.count(),0);assert.equal(used(h),0);assert.equal(pending(h),1);
     },
-    // 123. Unknown outcome (S69(3), S25).
+    // 123. Unknown outcome (S69(3), S25). The write is not sent again, also on a system of
+    // record that would treat a repeat as the same write (`idempotent`).
     async function unknownOutcome() {
-      for(const nonreader of [false,true]) {
-        const f=cov();if(nonreader)nonReader(f);
+      for(const nonreader of [false,true])for(const idempotent of [false,true]) {
+        const f=cov();if(nonreader)nonReader(f);f.sor.idempotent=idempotent;
         const r=req(f,'lost-outcome-'+nonreader),storedHash=f.core.prepare(r).change_hash;
         const token=ask(f,r),b=browser(f);await b.login();await b.show(token);await b.decide(token,'approve');
         f.sor.inject('after-write',()=>{throw Error('response lost');});
-        // S25: "Where the outcome is unknown and the system of record offers no way to
-        // treat a repeat as the same write, the server MUST NOT send the write again and
-        // answers that the outcome is unknown." The first answer states it too, never
-        // executing a write that did not run.
+        // S25: a write whose outcome is unknown MUST NOT be sent again; the server answers
+        // that the outcome is unknown. The first answer states it too.
         const first=call(f,r);
         assert(first.ok,JSON.stringify(first.approval));
         assert.equal(first.result.outcome,'unknown');
         assert(!Object.hasOwn(first.result,'changed'));
         assert(first.result.message.includes('did not report whether it was made'));
         assert.equal(f.count(),1);assert.equal(used(f),1);
-        // The system of record does not treat a repeat as the same write: the identical
-        // request does not execute and is answered that the outcome is unknown.
+        // The identical request sends nothing and is answered that the outcome is unknown.
+        let sends=0;const write=f.sor.write.bind(f.sor);
+        f.sor.write=(...given)=>{sends++;return write(...given);};
         const replay=call(f,r);
         assert(replay.ok,JSON.stringify(replay));
+        assert.equal(sends,0,'the identical request sends nothing, also where the system of record would accept a repeat: idempotent='+idempotent);
         assert.equal(replay.result.recorded_outcome.outcome,'unknown');
         assert.equal(replay.result.recorded_outcome.sent_now,false);
         assert(replay.result.recorded_outcome.message.includes('not known'));
@@ -600,27 +619,8 @@ export function cases({helpers:{setup,req,ask,browser,grant,concurrent},fixture,
         assert(learned.ok);assert.equal(learned.result.changed,1);
         assert.equal(learned.result.recorded_outcome.outcome,'success');
         assert(learned.result.recorded_outcome.message.includes(readableTime(learned.result.recorded_outcome.at)));
+        assert.equal(sends,0,'no later request sends the write again');
         assert.equal(f.count(),1);assert.equal(used(f),1);assert.equal(pending(f),0);
-        // Where the system of record treats the keyed repeat as the same write and the
-        // server sends it again, the answer says so and gives the recovered outcome.
-        const g=cov();if(nonreader)nonReader(g);g.sor.idempotent=true;
-        const gr=req(g,'keyed-lost-'+nonreader),grHash=g.core.prepare(gr).change_hash;
-        const gid=ask(g,gr),gb=browser(g);await gb.login();await gb.show(gid);await gb.decide(gid,'approve');
-        g.sor.inject('after-write',()=>{throw Error('response lost');});
-        const keyedFirst=call(g,gr);
-        assert(keyedFirst.ok,JSON.stringify(keyedFirst.approval));
-        assert.equal(keyedFirst.result.outcome,'unknown','the first answer states the unknown outcome too');
-        const recovered=call(g,gr);
-        assert(recovered.ok,JSON.stringify(recovered));
-        assert.equal(recovered.result.changed,1);
-        assert.equal(recovered.result.recorded_outcome.outcome,'success');
-        assert.equal(recovered.result.recorded_outcome.sent_now,false);
-        assert.equal(recovered.result.recorded_outcome.sent_again,true);
-        assert(recovered.result.recorded_outcome.message.includes('sent again'));
-        assert(recovered.result.recorded_outcome.message.includes('earlier attempt'));
-        assert(recovered.result.recorded_outcome.message.includes(readableTime(recovered.result.recorded_outcome.at)));
-        assert.equal(g.count(),1,'the keyed repeat applies no additional write');assert.equal(used(g),1);assert.equal(pending(g),0);
-        if(nonreader)assert(!Object.hasOwn(recovered.result,'change_hash'));else assert.equal(recovered.result.change_hash,grHash);
       }
     },
     // 124. Outcome of a consumed approval (S69, S64, S65, S68(6)). Covered operation.
@@ -774,8 +774,21 @@ export function cases({helpers:{setup,req,ask,browser,grant,concurrent},fixture,
         if(!retired)assert(page.body.includes('changed-131')&&page.body.includes('holder-131'),'the current values are shown');
         const current=f.core.db.prepare("SELECT * FROM pending WHERE context=? AND status='pending'").get(token);assert(current);
         const old=f.core.db.prepare("SELECT * FROM pending WHERE context=? AND status='stale'").get(token);assert(old,'the earlier approval is retained as stale');
+        const own=await b.show(old.id);assert.equal(own.status,200,'the page of the stale record itself opens');
+        assert(own.body.includes('Request changed'),'and says that the request changed (S70)');assert(!own.body.includes('name="decision"'));
+        // The form of the current request again: the page above has none.
+        await b.show(token);
         assert.equal((await b.decide(token,'approve')).status,200);
         const decided=await b.show(token);assert.equal(decided.status,200,decided.body);assert(!decided.body.includes('name="decision"'),'a decided request offers no second decision');
+      }
+      // S50, S67: the page of an approval that lapsed unused in its context, by its own link.
+      const f=cov(),token=ask(f,req(f,'lapsed-131')),id=f.core.db.prepare('SELECT id FROM pending').get().id,b=browser(f);await b.login();await b.show(token);
+      assert.equal((await b.decide(token,'approve')).status,200);f.time(f.now()+301);
+      for(const when of ['before','after']) {
+        const own=await b.show(id);
+        assert.equal(own.status,200,'the page of the lapsed record opens '+when+' the lapse was recorded');
+        assert(own.body.includes('Approval expired')&&!/can be used until/.test(own.body),'and says that the approval expired: '+own.body.replace(/<style>.*?<\/style>/s,''));
+        await b.show(token);
       }
     },
     // 132. Repeat without a read (S68(3), S42). Covered operation.
@@ -1006,11 +1019,11 @@ export function cases({helpers:{setup,req,ask,browser,grant,concurrent},fixture,
       assert.equal(f.pending.get(id).status,'superseded','the person record is closed as superseded');
       const b=browser(f);await b.login();await b.list();
       const page=await b.show(id);
-      assert(page.body.includes('This change already ran under another approval'),page.body.slice(0,300));
+      assert.match(page.body,/already (?:handled|ran) under another approval/,page.body.slice(0,300)); // S68(6)
       assert(!page.body.includes('name="decision"'));
       const post=await b.decide(id,'approve');
       assert.equal(post.status,403,'approving its old page does nothing');
-      assert(post.body.includes('already ran under another approval'));
+      assert.match(post.body,/already (?:handled|ran) under another approval/);
       assert.equal(f.core.db.prepare('SELECT count(*) n FROM page_decisions WHERE record=?').get(id).n,0,'no decision was recorded for the superseded record');
       assert.equal(f.count(),1);
       // S35/S50: the supersession is one atomic step with the consumption. Where the
@@ -1371,6 +1384,12 @@ export function cases({helpers:{setup,req,ask,browser,grant,concurrent},fixture,
         const whole=JSON.parse(full.content[0].text);
         assert(!Object.hasOwn(whole,'withheld'),'no withheld member when nothing is denied');
         assert.deepEqual(whole,f.sor.get(A,'rec-FIELD-153'),'a full reader sees the record unchanged');
+        // A field named like a name every object has is returned like any other, and what is
+        // read of one record is in no other answer. Off: read-inherits-names.
+        const named=JSON.parse('{"owner":"secret-owner-153","constructor":{"a":"1"},"__proto__":{"b":"2"},"x":{"__proto__":{"c":"3"}}}'),rest=structuredClone(named);
+        delete rest.owner;f.sor.seed(A,'rec-FIELD-153-names',named);f.sor.fieldPermission(A,P,OP,'/owner',false,'read');
+        const text=(await read('rec-FIELD-153-names')).content[0].text;
+        assert.equal(JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(text).properties).sort())),JSON.stringify(Object.fromEntries(Object.entries(rest).sort())),text);
       });
     },
   ];
